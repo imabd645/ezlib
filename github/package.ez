@@ -1,0 +1,17 @@
+{
+  "name": "github",
+  "version": "0.1.0",
+  "description": "GitHub REST API v3 client for EZ.",
+  "author": "Antigravity",
+  "main": "main.ez",
+  "license": "MIT",
+  "keywords": [
+    "github",
+    "api",
+    "rest",
+    "client"
+  ],
+  "dependencies": {
+    "httpx": "^1.0.1"
+  }
+}

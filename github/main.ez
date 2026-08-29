@@ -1,0 +1,106 @@
+use "httpx"
+
+export model ReposAPI {
+    client = nil
+
+    init(client) {
+        this.client = client
+    }
+
+    task get(owner, repo) {
+        r = this.client.get("/repos/" + owner + "/" + repo)
+        r.raiseForStatus()
+        give r.json()
+    }
+
+    task listForUser(username, perPage = 30, page = 1) {
+        r = this.client.get("/users/" + username + "/repos?per_page=" + str(perPage) + "&page=" + str(page))
+        r.raiseForStatus()
+        give r.json()
+    }
+}
+
+export model IssuesAPI {
+    client = nil
+
+    init(client) {
+        this.client = client
+    }
+
+    task list(owner, repo, state = "open", perPage = 30, page = 1) {
+        r = this.client.get("/repos/" + owner + "/" + repo + "/issues?state=" + state + "&per_page=" + str(perPage) + "&page=" + str(page))
+        r.raiseForStatus()
+        give r.json()
+    }
+
+    task create(owner, repo, title, body = "") {
+        payload = {
+            "title": title,
+            "body": body
+        }
+        r = this.client.post("/repos/" + owner + "/" + repo + "/issues", { "json": payload })
+        r.raiseForStatus()
+        give r.json()
+    }
+}
+
+export model UsersAPI {
+    client = nil
+
+    init(client) {
+        this.client = client
+    }
+
+    task get(username) {
+        r = this.client.get("/users/" + username)
+        r.raiseForStatus()
+        give r.json()
+    }
+
+    task me() {
+        r = this.client.get("/user")
+        r.raiseForStatus()
+        give r.json()
+    }
+}
+
+export model PullsAPI {
+    client = nil
+
+    init(client) {
+        this.client = client
+    }
+
+    task list(owner, repo, state = "open", perPage = 30, page = 1) {
+        r = this.client.get("/repos/" + owner + "/" + repo + "/pulls?state=" + state + "&per_page=" + str(perPage) + "&page=" + str(page))
+        r.raiseForStatus()
+        give r.json()
+    }
+}
+
+export model Client {
+    token = ""
+    http = nil
+    
+    repos = nil
+    issues = nil
+    users = nil
+    pulls = nil
+
+    init(token) {
+        this.token = token
+        this.http = Http()
+            .withBaseUrl("https://api.github.com")
+            .withHeader("Accept", "application/vnd.github.v3+json")
+            .withHeader("User-Agent", "ezlib-github")
+        
+        when typeOf(token) != "nil" and token != "" {
+            this.http = this.http.withHeader("Authorization", "Bearer " + token)
+        }
+
+        this.repos = ReposAPI(this.http)
+        this.issues = IssuesAPI(this.http)
+        this.users = UsersAPI(this.http)
+        this.pulls = PullsAPI(this.http)
+    }
+}

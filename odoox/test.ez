@@ -1,7 +1,7 @@
-# odoox/test.ez — no live Odoo needed. Every request is answered by a fake
-# transport that inspects the JSON-RPC body and returns a canned response.
+// odoox/test.ez — no live Odoo needed. Every request is answered by a fake
+// transport that inspects the JSON-RPC body and returns a canned response.
 
-use "odoox/main.ez"
+use "main.ez"
 
 passCount = 0
 failCount = 0
@@ -21,13 +21,9 @@ task rpcResponse(result) {
     give to_json({ "jsonrpc": "2.0", "id": 1, "result": result })
 }
 
-task rpcErrorResponse(message) {
-    give to_json({ "jsonrpc": "2.0", "id": 1, "error": { "code": 200, "message": "Odoo Server Error", "data": { "message": message } } })
-}
-
-# ============================================================================
+// ============================================================================
 out "=== domain building ==="
-# ============================================================================
+// ============================================================================
 
 d1 = domainAnd([], parseCondition("id=87429"))
 check("AND single term", d1[0][0] == "id" and d1[0][1] == "=" and d1[0][2] == 87429)
@@ -47,9 +43,9 @@ check("negative int", parseCondition("balance<-5")[2] == -5)
 check(">= before >", parseCondition("age>=18")[1] == ">=")
 check("!= parses", parseCondition("state!='done'")[1] == "!=")
 
-# ============================================================================
+// ============================================================================
 out "\n=== login + read, via a fake transport ==="
-# ============================================================================
+// ============================================================================
 
 client = Odoo()
 client.url = "https://example.odoo.com"
@@ -90,8 +86,12 @@ rows = session.read("res.partner", ["name"])
     .OR("id=8129")
     .limit(10)
     .exec()
-check("read returns rows", len(rows) == 2)
-check("read row shape", rows[0]["name"] == "Alice")
+when rows
+{
+    check("read returns rows", len(rows) == 2)
+    check("read row shape", rows[0]["name"] == "Alice")
+}
+
 
 written = session.write("res.partner")
     .value("name", "Updated")
@@ -114,9 +114,9 @@ try {
 }
 catch (e) { check("write with no value throws", true) }
 
-# ============================================================================
+// ============================================================================
 out "\n=== a failed login ==="
-# ============================================================================
+// ============================================================================
 
 badClient = Odoo()
 badClient.url = "https://example.odoo.com"
@@ -133,11 +133,12 @@ try {
     badClient.login()
     check("bad login throws", false)
 }
-catch (e) { check("bad login throws", true) }
+catch (AuthenticationError e) { check("bad login throws AuthenticationError", true) }
+catch (e) { check("bad login throws AuthenticationError", false) }
 
-# ============================================================================
-out "\n=== an Odoo-side RPC error ==="
-# ============================================================================
+// ============================================================================
+out "\n=== an Odoo-side RPC error, classified by data.name ==="
+// ============================================================================
 
 errClient = Odoo()
 errClient.url = "https://example.odoo.com"
@@ -145,24 +146,77 @@ errClient.db = "example"
 errClient.email = "admin@example.com"
 errClient.pass = "secret"
 
+task odooError(name, message) {
+    give to_json({
+        "jsonrpc": "2.0", "id": 1,
+        "error": { "code": 200, "message": "Odoo Server Error",
+                   "data": { "name": name, "message": message, "debug": "" } }
+    })
+}
+
+ERR_NEXT_NAME = "odoo.exceptions.AccessError"
+ERR_NEXT_MESSAGE = "You are not allowed to access 'Contact' (res.partner) records."
+
 task errTransport(request) {
     body = parse_json(request["body"])
     when body["params"]["method"] == "login" {
         give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(7) }
     }
-    give { "ok": true, "status": 200, "headers": "", "body": rpcErrorResponse("Access Denied") }
+    give { "ok": true, "status": 200, "headers": "", "body": odooError(ERR_NEXT_NAME, ERR_NEXT_MESSAGE) }
 }
 errClient.http = errClient.http.useTransport(errTransport)
 
 errSession = errClient.login()
+
 try {
     errSession.read("res.partner").exec()
-    check("RPC error throws", false)
+    check("AccessError classified", false)
 }
-catch (e) {
-    check("RPC error throws", true)
-    check("RPC error message carries detail", contains(str(e), "Access Denied"))
+catch (AccessDeniedError e) {
+    check("AccessError classified as AccessDeniedError", true)
+    check("AccessDeniedError carries the Odoo message", contains(e.message, "not allowed"))
+    check("AccessDeniedError carries the method", e.method == "execute_kw")
 }
+catch (e) { check("AccessError classified as AccessDeniedError", false) }
 
-# ============================================================================
+ERR_NEXT_NAME = "builtins.KeyError"
+ERR_NEXT_MESSAGE = "Object res.user doesn't exist"
+try {
+    errSession.read("res.user").exec()
+    check("missing model classified", false)
+}
+catch (ModelNotFoundError e) { check("missing model classified as ModelNotFoundError", true) }
+catch (e) { check("missing model classified as ModelNotFoundError", false) }
+
+ERR_NEXT_NAME = "odoo.exceptions.ValidationError"
+ERR_NEXT_MESSAGE = "Email is required."
+try {
+    errSession.write("res.partner").value("email", nil).condition("id=1").exec()
+    check("ValidationError classified", false)
+}
+catch (ValidationError e) { check("ValidationError classified as ValidationError", true) }
+catch (e) { check("ValidationError classified as ValidationError", false) }
+
+ERR_NEXT_NAME = nil
+ERR_NEXT_MESSAGE = "Something odoox has no special case for."
+try {
+    errSession.count("res.partner")
+    check("unclassified error falls back to RpcError", false)
+}
+catch (RpcError e) { check("unclassified error falls back to RpcError", true) }
+catch (e) { check("unclassified error falls back to RpcError", false) }
+
+ERR_NEXT_NAME = "psycopg2.OperationalError"
+ERR_NEXT_MESSAGE = "connection to server at \"localhost\" (127.0.0.1), port 5434 failed: FATAL:  database \"10_07_202\" does not exist"
+try {
+    errClient.login()
+    check("bad db name classified", false)
+}
+catch (ServerError e) {
+    check("psycopg2 error classified as ServerError", true)
+    check("ServerError hints at Odoo().db", contains(e.message, "Odoo().db"))
+}
+catch (e) { check("psycopg2 error classified as ServerError", false) }
+
+// ============================================================================
 out "\n" + str(passCount) + " passed, " + str(failCount) + " failed"

@@ -1,8 +1,8 @@
-# ============================================================================
-# Audio package test suite — non-interactive.
-#
-# Plays a short system sound; no dialogs, no blocking waits.
-# ============================================================================
+// ============================================================================
+// Audio package test suite — non-interactive.
+//
+// Plays a short system sound; no dialogs, no blocking waits.
+// ============================================================================
 use "audio"
 
 _pass = 0
@@ -71,8 +71,8 @@ when not haveSound {
 
     out ""
     out "== paths containing spaces =="
-    # MCI reads an unquoted path as a filename plus flags, so anything under a
-    # folder with a space in it failed to open until the path was quoted.
+    // MCI reads an unquoted path as a filename plus flags, so anything under a
+    // folder with a space in it failed to open until the path was quoted.
     COPY = "_audio test copy.wav"
     src = File(SND, "rb")
     data = src.readAll()

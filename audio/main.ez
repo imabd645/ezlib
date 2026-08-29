@@ -1,41 +1,73 @@
-# ============================================================================
-# EZ Audio Library — MP3 / WAV / MIDI playback via Win32 MCI (Winmm.dll)
-#
-#   play("song.mp3")                  # start, return immediately
-#   play("song.mp3", true)            # block until it finishes
-#   play("bg.mp3", false, "music")    # a named track, alongside others
-#   pause()  resume()  stop()
-#   seek(30000)                       # jump to 30s
-#   out status()                      # "playing" | "paused" | "stopped" | ...
-#
-# Every call takes an optional track name, so several sounds can play at once.
-# Without one they act on the default track.
-# ============================================================================
+// ============================================================================
+// EZ Audio Library — MP3 / WAV / MIDI playback via Win32 MCI (Winmm.dll)
+//
+//   music = AudioManager.track("music")
+//   music.play("bg.mp3")                    // start, return immediately
+//   music.play("song.mp3", true)            // block until it finishes
+//   music.pause()  music.resume()  music.stop()
+//   music.seek(30000)                       // jump to 30s
+//   out music.status()                      // "playing" | "paused" | "stopped" | "not open"
+//
+//   sfx = AudioManager.track("sfx")
+//   sfx.enqueue("hit.mp3")
+//   sfx.enqueue("combo.mp3")
+//   sfx.playQueue()                          // blocking, plays both in order
+//
+//   music.onFinished(fn(t) { out t.name + " finished" })
+//   while gameRunning {
+//       AudioManager.tickAll()               // required for onFinished()/queue
+//                                             // auto-advance to actually fire --
+//                                             // see "Finished callbacks" below
+//       ...
+//   }
+//
+// Each named track is its own object with its own MCI alias, so several
+// sounds can play at once without stepping on each other. AudioManager.track()
+// is the recommended way to get one -- it hands back the same object every
+// time you ask for the same name, rather than opening a second competing
+// handle to the same underlying device.
+//
+// A handful of module-level functions (play(), stop(), status(), ... and
+// playSound()) are kept at the bottom for drop-in compatibility with the old
+// flat API; they just delegate to AudioManager under the hood.
+// ============================================================================
 
 __winmm = os_load_lib("Winmm.dll")
 when __winmm == 0 { throw "ezaudio: Winmm.dll not found" }
 
 export model AudioFFI {
-    static mciSendString    = os_get_func(__winmm, "mciSendStringA")
+    static mciSendString     = os_get_func(__winmm, "mciSendStringA")
     static mciGetErrorString = os_get_func(__winmm, "mciGetErrorStringA")
-    static playSound        = os_get_func(__winmm, "PlaySoundA")
+    static playSound         = os_get_func(__winmm, "PlaySoundA")
 }
+
+// The DLL loaded, but that doesn't guarantee every entry point we need is
+// actually in it (a wrong/ancient Winmm.dll, a stub, ...). Without this check
+// a missing function silently became a null pointer, and every os_call
+// against it below would target address 0 instead of failing with a message
+// the way the DLL-load check above does.
+when AudioFFI.mciSendString == 0 { throw "ezaudio: mciSendStringA not found in Winmm.dll" }
+when AudioFFI.mciGetErrorString == 0 { throw "ezaudio: mciGetErrorStringA not found in Winmm.dll" }
+when AudioFFI.playSound == 0 { throw "ezaudio: PlaySoundA not found in Winmm.dll" }
 
 export AUDIO_ERROR = "audio/error: "
 
-# Default track name used when the caller does not pass one.
+// Default track name used when the caller does not pass one.
 _AUDIO_DEFAULT = "ez_audio_track"
 
-# Every alias this library has opened, so stopAll() can close them and status()
-# can tell "never opened" from "opened and stopped".
-_audioOpen = {}
+// Every Track this library has constructed, keyed by sanitized MCI alias, so
+// AudioManager can reuse/close/list/tick them all.
+_audioRegistry = {}
 
+// Error state for playSound() only -- it isn't tied to any alias/Track, so it
+// has nowhere else to put its last error. Every MCI-based, per-track failure
+// lives on that Track's own .lastErrorText() instead.
 _audioLastError = ""
 
-# ── MCI plumbing ─────────────────────────────────────────────────────────────
+// ── MCI plumbing ─────────────────────────────────────────────────────────────
 
-# MCI returns 0 on success; anything else is an error code whose text has to be
-# fetched separately.
+// MCI returns 0 on success; anything else is an error code whose text has to be
+// fetched separately.
 task _mciErrorText(code) {
     buf = os_alloc(256)
     ok = os_call(AudioFFI.mciGetErrorString, "int", code, buf, 255)
@@ -46,7 +78,10 @@ task _mciErrorText(code) {
     give text
 }
 
-# Send a command and capture its reply (MCI writes into the return buffer).
+// Send a command and capture its reply (MCI writes into the return buffer).
+// Returns { "ok", "code", "reply" } and also updates the module-level
+// _audioLastError, which callers read from immediately afterward (there is
+// no concurrency here, so that's safe).
 task _mciSend(command, wantReply) {
     buf = 0
     bufLen = 0
@@ -71,14 +106,19 @@ task _mciQuery(command) {
     give _mciSend(command, true)["reply"]
 }
 
-# A path containing a space MUST be quoted or MCI reads the first word as the
-# filename and the rest as command flags -- which is why this used to fail on
-# anything under "C:\Program Files" or a Desktop folder with a space in it.
+// A path containing a space MUST be quoted or MCI reads the first word as the
+// filename and the rest as command flags -- which is why this used to fail on
+// anything under "C:\Program Files" or a Desktop folder with a space in it.
 task _mciPath(p) {
     give "\"" + str(p) + "\""
 }
 
-# An alias may not contain spaces or quotes; it is a bare token in the command.
+// An alias may not contain spaces or quotes; it is a bare token in the command.
+// NOTE: this maps every non-alphanumeric character to "_", so two different
+// raw names can sanitize to the same alias (e.g. "bg!1" and "bg@1" both
+// become "bg_1"). Track's constructor guards against that collision -- see
+// the comment there -- rather than silently letting a second track close and
+// replace a first one under the caller's feet.
 task _mciAlias(name) {
     s = str(name)
     clean = ""
@@ -94,195 +134,465 @@ task _mciAlias(name) {
     give clean
 }
 
-# ── Playback ─────────────────────────────────────────────────────────────────
+// ── Track ─────────────────────────────────────────────────────────────────
 
-# Open and start a file. `wait` blocks until playback finishes.
-# Returns true on success; the reason for a failure is in lastError().
-export task play(filepath, wait_for_finish = false, track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
+export model Track {
 
-    # Report a missing file directly instead of leaving MCI to produce
-    # "cannot find the specified file", which does not say which one.
-    when not File.exists(filepath) {
-        _audioLastError = "no such file: " + str(filepath)
+    // Prefer AudioManager.track(name) over calling Track(name) directly --
+    // it reuses an existing track under the same name instead of creating a
+    // second object bound to the same underlying MCI alias. Track's own
+    // constructor still guards against the one case that matters most: two
+    // *different* raw names sanitizing to the *same* alias, which would
+    // otherwise let a second track silently close and take over a first
+    // one's device out from under it, with nothing telling you it happened.
+    init(name = nil) {
+        rawName = name == nil ? _AUDIO_DEFAULT : str(name)
+        alias = _mciAlias(rawName)
+        when has_key(_audioRegistry, alias) {
+            existing = _audioRegistry[alias]
+            when existing.name != rawName {
+                throw AUDIO_ERROR + "track name \"" + rawName + "\" sanitizes to the same MCI alias (\"" + alias + "\") as existing track \"" + existing.name + "\" -- pick a name that differs in its letters, digits, or underscores"
+            }
+        }
+        self.name = rawName
+        self.alias = alias
+        self.filepath = nil
+        self.lastError = ""
+        self.onFinishedCallback = nil
+        self.queue = []
+        self.wasPlaying = false
+        _audioRegistry[alias] = self
+    }
+
+    // ── Playback ─────────────────────────────────────────────────────────
+
+    // Open and start a file. `waitForFinish` blocks until playback finishes.
+    // Returns true on success; the reason for a failure is in lastErrorText().
+    task play(filepath, waitForFinish = false) {
+        // Report a missing file directly instead of leaving MCI to produce
+        // "cannot find the specified file", which does not say which one.
+        when not File.exists(filepath) {
+            self.lastError = "no such file: " + str(filepath)
+            give false
+        }
+
+        // Close any previous holder of this alias, or `open` fails with
+        // "device name is already in use".
+        _mciCmd("close " + self.alias)
+
+        res = _mciSend("open " + _mciPath(filepath) + " alias " + self.alias, false)
+        when not res["ok"] {
+            self.lastError = _audioLastError
+            self.filepath = nil
+            give false
+        }
+        self.filepath = str(filepath)
+        self.lastError = ""
+
+        when waitForFinish {
+            ok = _mciCmd("play " + self.alias + " wait")
+            self.wasPlaying = false
+            give ok
+        }
+        ok = _mciCmd("play " + self.alias)
+        self.wasPlaying = ok
+        give ok
+    }
+
+    // Play and block until the track finishes or `timeoutMs` elapses.
+    // Returns true if it played to the end.
+    //
+    // This used to loop on `not isPlaying()`, which meant a pause() call
+    // during the wait -- or the brief transitional state MCI can sit in
+    // right after open+play, before playback has actually started -- both
+    // read as "not playing" and got reported as "finished". Checking
+    // specifically for the "stopped" mode (via _isFinished()) instead of
+    // merely "not playing" fixes both: pausing no longer looks like
+    // finishing, and a transitional pre-playback state doesn't either.
+    task playFor(filepath, timeoutMs) {
+        when not self.play(filepath, false) { give false }
+        waited = 0
+        while waited < timeoutMs {
+            when self._isFinished() { give true }
+            wait(50)
+            waited = waited + 50
+        }
         give false
     }
 
-    # Close any previous holder of this alias, or `open` fails with
-    # "device name is already in use".
-    _mciCmd("close " + alias)
+    task stop() {
+        // Nothing was open -- treat it as a successful no-op rather than
+        // sending MCI a stop/close for an alias it's never heard of, which
+        // used to fail and leave lastErrorText() holding a real MCI
+        // device-error string for what was really just "there was nothing
+        // to stop".
+        when self.filepath == nil { give true }
+        ok = _mciCmd("stop " + self.alias)
+        _mciCmd("close " + self.alias)
+        self.filepath = nil
+        self.wasPlaying = false
+        give ok
+    }
 
-    res = _mciSend("open " + _mciPath(filepath) + " alias " + alias, false)
-    when not res["ok"] { give false }
-    _audioOpen[alias] = str(filepath)
+    task pause() {
+        when self.filepath == nil { give false }
+        give _mciCmd("pause " + self.alias)
+    }
 
-    when wait_for_finish { give _mciCmd("play " + alias + " wait") }
-    give _mciCmd("play " + alias)
+    task resume() {
+        when self.filepath == nil { give false }
+        give _mciCmd("resume " + self.alias)
+    }
+
+    // Restart from the beginning.
+    task restart() {
+        when self.filepath == nil { give false }
+        _mciCmd("seek " + self.alias + " to start")
+        give _mciCmd("play " + self.alias)
+    }
+
+    // ── Fading ───────────────────────────────────────────────────────────
+    // Blocking, like playFor() -- ezaudio has no background timer, so a
+    // fade is a foreground loop that sleeps in small steps and nudges the
+    // volume each time, the same way playFor() polls for completion.
+
+    task fadeIn(filepath, durationMs, targetVolume = 1000, stepMs = 50) {
+        self.volume(0)
+        when not self.play(filepath, false) { give false }
+        give self.fadeToVolume(targetVolume, durationMs, stepMs)
+    }
+
+    task fadeOut(durationMs, stepMs = 50) {
+        when self.filepath == nil { give true }
+        self.fadeToVolume(0, durationMs, stepMs)
+        give self.stop()
+    }
+
+    // Ramps the currently-playing track's volume to `targetLevel` (0-1000)
+    // over `durationMs`, without restarting playback. fadeIn()/fadeOut()
+    // are both built on this.
+    task fadeToVolume(targetLevel, durationMs, stepMs = 50) {
+        when self.filepath == nil { give false }
+        startVol = self.getVolume()
+        when startVol < 0 { startVol = 0 }
+        target = targetLevel
+        when target < 0 { target = 0 }
+        when target > 1000 { target = 1000 }
+        steps = floor(durationMs / stepMs)
+        when steps < 1 { steps = 1 }
+        i = 0
+        while i < steps {
+            wait(stepMs)
+            i = i + 1
+            v = floor(startVol + ((target - startVol) * i) / steps)
+            self.volume(v)
+        }
+        self.volume(target)
+        give true
+    }
+
+    // ── Playlist / queue ─────────────────────────────────────────────────
+
+    task enqueue(filepath) {
+        self.queue = self.queue + [str(filepath)]
+        give self
+    }
+
+    task enqueueAll(paths) {
+        get p in paths { self.queue = self.queue + [str(p)] }
+        give self
+    }
+
+    task clearQueue() {
+        self.queue = []
+        give self
+    }
+
+    task queueLength() {
+        give len(self.queue)
+    }
+
+    // Blocking: plays every queued file in order, each to completion,
+    // before returning. For a non-blocking auto-advancing queue, use
+    // enqueue() + onFinished()/tick() instead -- see "Finished callbacks"
+    // below.
+    task playQueue() {
+        allOk = true
+        while len(self.queue) > 0 {
+            f = self._dequeue()
+            when not self._playToFinish(f) { allOk = false }
+        }
+        give allOk
+    }
+
+    task _playToFinish(filepath) {
+        when not self.play(filepath, false) { give false }
+        while not self._isFinished() {
+            wait(50)
+        }
+        give true
+    }
+
+    task _dequeue() {
+        first = self.queue[0]
+        rest = []
+        i = 1
+        while i < len(self.queue) {
+            rest = rest + [self.queue[i]]
+            i = i + 1
+        }
+        self.queue = rest
+        give first
+    }
+
+    // ── Finished callbacks ───────────────────────────────────────────────
+    // ezaudio has no background thread or timer of its own -- MCI playback
+    // state can only be observed by asking it, so onFinished() only ever
+    // fires when something asks. That something is tick() (or
+    // AudioManager.tickAll() for every registered track at once), and it
+    // has to be called periodically by the host program -- once per
+    // game-loop frame, or on a timer you drive yourself. Nothing here
+    // spawns a thread to call it for you.
+
+    task onFinished(callback) {
+        self.onFinishedCallback = callback
+        give self
+    }
+
+    task tick() {
+        when self.filepath == nil { give nil }
+        nowPlaying = self.isPlaying()
+        when self.wasPlaying and not nowPlaying and self._isFinished() {
+            self.wasPlaying = false
+            cb = self.onFinishedCallback
+            when cb != nil { cb(self) }
+            when len(self.queue) > 0 {
+                nxt = self._dequeue()
+                self.play(nxt, false)
+            }
+            give nil
+        }
+        when nowPlaying { self.wasPlaying = true }
+        give nil
+    }
+
+    task _isFinished() {
+        s = self.status()
+        give s == "stopped" or s == "not open"
+    }
+
+    // ── State ────────────────────────────────────────────────────────────
+
+    // "playing" | "paused" | "stopped" | "not open"
+    task status() {
+        when self.filepath == nil { give "not open" }
+        mode = _mciQuery("status " + self.alias + " mode")
+        when len(mode) == 0 { give "not open" }
+        give mode
+    }
+
+    task isPlaying() { give self.status() == "playing" }
+    task isPaused()  { give self.status() == "paused" }
+    task isStopped() { give self.status() == "stopped" }
+
+    // Current playback position in milliseconds, or -1 when nothing is loaded.
+    task position() {
+        when self.filepath == nil { give -1 }
+        _mciCmd("set " + self.alias + " time format milliseconds")
+        r = _mciQuery("status " + self.alias + " position")
+        when len(r) == 0 { give -1 }
+        try { give num(r) } catch (e) { give -1 }
+    }
+
+    task positionSeconds() {
+        ms = self.position()
+        when ms < 0 { give -1 }
+        give ms / 1000.0
+    }
+
+    // Total length in milliseconds, or -1 when nothing is loaded.
+    task length() {
+        when self.filepath == nil { give -1 }
+        _mciCmd("set " + self.alias + " time format milliseconds")
+        r = _mciQuery("status " + self.alias + " length")
+        when len(r) == 0 { give -1 }
+        try { give num(r) } catch (e) { give -1 }
+    }
+
+    task lengthSeconds() {
+        ms = self.length()
+        when ms < 0 { give -1 }
+        give ms / 1000.0
+    }
+
+    // Jump to a position in milliseconds. Playback continues if it was playing.
+    task seek(ms) {
+        when self.filepath == nil { give false }
+        wasPlaying = self.isPlaying()
+        _mciCmd("set " + self.alias + " time format milliseconds")
+        ok = _mciCmd("seek " + self.alias + " to " + str(ms))
+        // `seek` always stops playback, so resume it if the caller was mid-play.
+        when ok and wasPlaying { _mciCmd("play " + self.alias) }
+        give ok
+    }
+
+    task seekSeconds(s) {
+        give self.seek(floor(s * 1000))
+    }
+
+    // The file currently loaded, or nil.
+    task current() {
+        give self.filepath
+    }
+
+    // ── Volume ───────────────────────────────────────────────────────────
+    // NOTE: MCI's `setaudio ... volume` support is driver-dependent -- it's
+    // documented for the waveaudio driver (WAV) but MP3 playback is
+    // typically handled by the MPEGVideo driver, and not every MCI driver
+    // honors this command the same way. This library can't verify that
+    // split without a live Winmm.dll and real files to test against, so if
+    // volume() silently has no audible effect on MP3s specifically, that's
+    // the driver, not a bug here -- worth confirming on your target machine.
+
+    // Set volume, 0-1000. Values outside the range are clamped rather than
+    // passed through to MCI, which rejects them and leaves the volume
+    // unchanged.
+    task volume(level) {
+        v = level
+        when typeOf(v) != "integer" and typeOf(v) != "float" { v = 0 }
+        when v < 0 { v = 0 }
+        when v > 1000 { v = 1000 }
+        give _mciCmd("setaudio " + self.alias + " volume to " + str(floor(v)))
+    }
+
+    // Current volume 0-1000, or -1 if it cannot be read.
+    task getVolume() {
+        when self.filepath == nil { give -1 }
+        r = _mciQuery("status " + self.alias + " volume")
+        when len(r) == 0 { give -1 }
+        try { give num(r) } catch (e) { give -1 }
+    }
+
+    task mute()   { give _mciCmd("setaudio " + self.alias + " off") }
+    task unmute() { give _mciCmd("setaudio " + self.alias + " on") }
+
+    // ── Diagnostics ──────────────────────────────────────────────────────
+
+    // Text of the last MCI failure on this track. Empty when the last call
+    // succeeded.
+    task lastErrorText() {
+        give self.lastError
+    }
 }
 
-# Play a WAV without the MCI machinery -- lower latency, good for UI blips.
-# WAV only; PlaySound cannot decode MP3.
-#
-# The parameter is `nonBlocking`, not `async`: `async` is an EZ keyword and
-# cannot be used as a parameter name.
+// ── AudioManager ─────────────────────────────────────────────────────────────
+
+export model AudioManager {
+
+    // Gets the track registered under `name`, creating it if it doesn't
+    // exist yet. Prefer this over calling Track(name) directly -- repeated
+    // calls with the same name hand back the *same* object instead of
+    // opening a second competing handle to the same MCI alias.
+    static task track(name = nil) {
+        rawName = name == nil ? _AUDIO_DEFAULT : str(name)
+        alias = _mciAlias(rawName)
+        when has_key(_audioRegistry, alias) {
+            existing = _audioRegistry[alias]
+            when existing.name == rawName { give existing }
+        }
+        give Track(rawName)
+    }
+
+    static task default() {
+        give AudioManager.track(_AUDIO_DEFAULT)
+    }
+
+    // True if a track named exactly `name` has been created (whether or
+    // not anything is currently playing on it).
+    static task exists(name) {
+        alias = _mciAlias(str(name))
+        when not has_key(_audioRegistry, alias) { give false }
+        give _audioRegistry[alias].name == str(name)
+    }
+
+    // Stop and close every track that currently has something open.
+    // Returns how many were actually playing/open.
+    static task stopAll() {
+        n = 0
+        get alias in keys(_audioRegistry) {
+            t = _audioRegistry[alias]
+            when t.filepath != nil {
+                t.stop()
+                n = n + 1
+            }
+        }
+        give n
+    }
+
+    // Names of every track that currently has something open.
+    static task tracks() {
+        result = []
+        get alias in keys(_audioRegistry) {
+            when _audioRegistry[alias].filepath != nil { push(result, _audioRegistry[alias].name) }
+        }
+        give result
+    }
+
+    // Calls .tick() on every registered track. Call this once per
+    // game-loop frame (or on your own timer) if you use onFinished() or
+    // queue auto-advance on more than one track -- see the comment on
+    // Track.tick() for why this has to be driven from the outside.
+    static task tickAll() {
+        get alias in keys(_audioRegistry) {
+            _audioRegistry[alias].tick()
+        }
+        give nil
+    }
+}
+
+// ── Play a WAV without MCI ───────────────────────────────────────────────────
+// Lower latency, good for UI blips. WAV only; PlaySound cannot decode MP3.
+// Not alias/Track-based -- Win32's PlaySound has no concept of named handles,
+// so this stays a plain module function rather than a Track method.
+//
+// The parameter is `nonBlocking`, not `async`: `async` is an EZ keyword and
+// cannot be used as a parameter name.
 export task playSound(filepath, nonBlocking = true) {
     when not File.exists(filepath) {
         _audioLastError = "no such file: " + str(filepath)
         give false
     }
-    # SND_FILENAME 0x00020000 | SND_ASYNC 0x0001 | SND_SYNC 0x0000
+    // SND_FILENAME 0x00020000 | SND_ASYNC 0x0001 | SND_SYNC 0x0000
     flags = 0x00020000
     when nonBlocking { flags = flags + 1 }
     rc = os_call(AudioFFI.playSound, "int", str(filepath), 0, flags)
     give rc != 0
 }
 
-export task stop(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    ok = _mciCmd("stop " + alias)
-    _mciCmd("close " + alias)
-    when has_key(_audioOpen, alias) { _audioOpen[alias] = nil }
-    give ok
+// ── Backward-compatible flat API ─────────────────────────────────────────────
+// Delegates to AudioManager.track(...) so existing callers that pass a bare
+// track *name* string keep working unchanged. New code should prefer
+// AudioManager.track(name) and the Track methods directly.
+
+export task play(filepath, wait_for_finish = false, track = nil) {
+    give AudioManager.track(track).play(filepath, wait_for_finish)
 }
-
-export task pause(track = nil) {
-    give _mciCmd("pause " + _mciAlias(track == nil ? _AUDIO_DEFAULT : track))
-}
-
-export task resume(track = nil) {
-    give _mciCmd("resume " + _mciAlias(track == nil ? _AUDIO_DEFAULT : track))
-}
-
-# Restart from the beginning.
-export task restart(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    _mciCmd("seek " + alias + " to start")
-    give _mciCmd("play " + alias)
-}
-
-# Stop and close every track this library opened.
-export task stopAll() {
-    n = 0
-    get alias in keys(_audioOpen) {
-        when typeOf(_audioOpen[alias]) != "nil" {
-            _mciCmd("stop " + alias)
-            _mciCmd("close " + alias)
-            _audioOpen[alias] = nil
-            n = n + 1
-        }
-    }
-    give n
-}
-
-# ── State ────────────────────────────────────────────────────────────────────
-
-# "playing" | "paused" | "stopped" | "not open"
-export task status(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    when not has_key(_audioOpen, alias) or typeOf(_audioOpen[alias]) == "nil" { give "not open" }
-    mode = _mciQuery("status " + alias + " mode")
-    when len(mode) == 0 { give "not open" }
-    give mode
-}
-
-export task isPlaying(track = nil) {
-    give status(track) == "playing"
-}
-
-export task isPaused(track = nil) {
-    give status(track) == "paused"
-}
-
-# Current playback position in milliseconds, or -1 when nothing is loaded.
-export task position(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    _mciCmd("set " + alias + " time format milliseconds")
-    r = _mciQuery("status " + alias + " position")
-    when len(r) == 0 { give -1 }
-    try { give num(r) } catch (e) { give -1 }
-}
-
-# Total length in milliseconds, or -1 when nothing is loaded.
-export task length(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    _mciCmd("set " + alias + " time format milliseconds")
-    r = _mciQuery("status " + alias + " length")
-    when len(r) == 0 { give -1 }
-    try { give num(r) } catch (e) { give -1 }
-}
-
-# Jump to a position in milliseconds. Playback continues if it was playing.
-export task seek(ms, track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    wasPlaying = status(track) == "playing"
-    _mciCmd("set " + alias + " time format milliseconds")
-    ok = _mciCmd("seek " + alias + " to " + str(ms))
-    # `seek` always stops playback, so resume it if the caller was mid-play.
-    when ok and wasPlaying { _mciCmd("play " + alias) }
-    give ok
-}
-
-# The file currently loaded on a track, or nil.
-export task current(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    when not has_key(_audioOpen, alias) { give nil }
-    give _audioOpen[alias]
-}
-
-# Names of every track this library currently has open.
-export task tracks() {
-    result = []
-    get alias in keys(_audioOpen) {
-        when typeOf(_audioOpen[alias]) != "nil" { push(result, alias) }
-    }
-    give result
-}
-
-# ── Volume ───────────────────────────────────────────────────────────────────
-
-# Set volume, 0-1000. Values outside the range are clamped rather than passed
-# through to MCI, which rejects them and leaves the volume unchanged.
-export task volume(level, track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    v = level
-    when typeOf(v) != "integer" and typeOf(v) != "float" { v = 0 }
-    when v < 0 { v = 0 }
-    when v > 1000 { v = 1000 }
-    give _mciCmd("setaudio " + alias + " volume to " + str(floor(v)))
-}
-
-# Current volume 0-1000, or -1 if it cannot be read.
-export task getVolume(track = nil) {
-    alias = _mciAlias(track == nil ? _AUDIO_DEFAULT : track)
-    r = _mciQuery("status " + alias + " volume")
-    when len(r) == 0 { give -1 }
-    try { give num(r) } catch (e) { give -1 }
-}
-
-export task mute(track = nil) {
-    give _mciCmd("setaudio " + _mciAlias(track == nil ? _AUDIO_DEFAULT : track) + " off")
-}
-
-export task unmute(track = nil) {
-    give _mciCmd("setaudio " + _mciAlias(track == nil ? _AUDIO_DEFAULT : track) + " on")
-}
-
-# ── Diagnostics ──────────────────────────────────────────────────────────────
-
-# Text of the last MCI failure. Empty when the last call succeeded.
-export task lastError() {
-    give _audioLastError
-}
-
-# Play and block until the track finishes or `timeoutMs` elapses.
-# Returns true if it played to the end.
-export task playFor(filepath, timeoutMs, track = nil) {
-    when not play(filepath, false, track) { give false }
-    waited = 0
-    while waited < timeoutMs {
-        when not isPlaying(track) { give true }
-        wait(50)
-        waited = waited + 50
-    }
-    give false
-}
+export task stop(track = nil)     { give AudioManager.track(track).stop() }
+export task pause(track = nil)    { give AudioManager.track(track).pause() }
+export task resume(track = nil)   { give AudioManager.track(track).resume() }
+export task restart(track = nil)  { give AudioManager.track(track).restart() }
+export task status(track = nil)   { give AudioManager.track(track).status() }
+export task isPlaying(track = nil) { give AudioManager.track(track).isPlaying() }
+export task isPaused(track = nil)  { give AudioManager.track(track).isPaused() }
+export task position(track = nil)  { give AudioManager.track(track).position() }
+export task length(track = nil)    { give AudioManager.track(track).length() }
+export task seek(ms, track = nil)  { give AudioManager.track(track).seek(ms) }
+export task current(track = nil)   { give AudioManager.track(track).current() }
+export task volume(level, track = nil)   { give AudioManager.track(track).volume(level) }
+export task getVolume(track = nil)       { give AudioManager.track(track).getVolume() }
+export task mute(track = nil)   { give AudioManager.track(track).mute() }
+export task unmute(track = nil) { give AudioManager.track(track).unmute() }
+export task lastError(track = nil) { give AudioManager.track(track).lastErrorText() }
+export task playFor(filepath, timeoutMs, track = nil) { give AudioManager.track(track).playFor(filepath, timeoutMs) }
+export task stopAll() { give AudioManager.stopAll() }
+export task tracks()  { give AudioManager.tracks() }

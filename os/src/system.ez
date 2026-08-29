@@ -7,9 +7,9 @@ use "process.ez"
 use "util.ez"
 
 export model OSSystem {
-    task platform() { give "windows" }
+    task platform() { give os() }
 
-    task isWindows() { give true }
+    task isWindows() { give os()=="windows" }
 
     task uptime() { give os_call(OSFFI.getTickCount64, "int") / 1000.0 }
 

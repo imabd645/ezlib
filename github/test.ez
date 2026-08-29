@@ -1,0 +1,89 @@
+use "github" as *
+use "env"
+
+// Mock the HTTP client just to verify endpoint URLs and params without making actual calls.
+model MockHttp {
+    baseUrl = ""
+    headers = {}
+    lastUrl = ""
+    lastMethod = ""
+    lastPayload = nil
+
+    task withBaseUrl(url) {
+        this.baseUrl = url
+        give this
+    }
+
+    task withHeader(key, val) {
+        this.headers[key] = val
+        give this
+    }
+
+    task get(path) {
+        this.lastMethod = "GET"
+        this.lastUrl = this.baseUrl + path
+        give this
+    }
+
+    task post(path, payload) {
+        this.lastMethod = "POST"
+        this.lastUrl = this.baseUrl + path
+        this.lastPayload = payload["json"]
+        give this
+    }
+    
+    // Stub response methods for tests
+    task raiseForStatus() { }
+    task json() { give {"success": true, "mocked": true} }
+}
+
+out "--- Testing github package ---"
+
+// 1. Test Client Initialization
+out "Testing client init..."
+client = Client("test_token")
+client.http = MockHttp().withBaseUrl("https://api.github.com").withHeader("Authorization", "Bearer test_token")
+
+// 2. Test Repos
+out "Testing repos.get..."
+client.repos.get("torvalds", "linux")
+when client.http.lastUrl != "https://api.github.com/repos/torvalds/linux" {
+    throw Error("Repos get URL mismatch: " + client.http.lastUrl)
+}
+
+out "Testing repos.listForUser..."
+client.repos.listForUser("imabd645")
+when client.http.lastUrl != "https://api.github.com/users/imabd645/repos?per_page=30&page=1" {
+    throw Error("Repos list URL mismatch: " + client.http.lastUrl)
+}
+
+// 3. Test Issues
+out "Testing issues.list..."
+client.issues.list("torvalds", "linux")
+when client.http.lastUrl != "https://api.github.com/repos/torvalds/linux/issues?state=open&per_page=30&page=1" {
+    throw Error("Issues list URL mismatch: " + client.http.lastUrl)
+}
+
+out "Testing issues.create..."
+client.issues.create("torvalds", "linux", "Fix it", "Body here")
+when client.http.lastUrl != "https://api.github.com/repos/torvalds/linux/issues" {
+    throw Error("Issues create URL mismatch: " + client.http.lastUrl)
+}
+when typeOf(client.http.lastPayload) == "nil" or client.http.lastPayload["title"] != "Fix it" {
+    throw Error("Issues create payload mismatch")
+}
+
+// 4. Test Users
+out "Testing users.get..."
+client.users.get("imabd645")
+when client.http.lastUrl != "https://api.github.com/users/imabd645" {
+    throw Error("Users get URL mismatch: " + client.http.lastUrl)
+}
+
+out "Testing users.me..."
+client.users.me()
+when client.http.lastUrl != "https://api.github.com/user" {
+    throw Error("Users me URL mismatch: " + client.http.lastUrl)
+}
+
+out "All github library mock tests passed!"

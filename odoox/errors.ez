@@ -85,6 +85,19 @@ export model ValidationError extends RpcError {
     task toString() { give "ValidationError: " + self.message }
 }
 
+// psycopg2 / the WSGI layer itself failing -- the database name is wrong, the
+// Postgres server is down, a query timed out on Odoo's side. Not something
+// fixed by changing the domain or the fields requested, and not the caller's
+// fault the way AccessError/ValidationError are -- worth catching separately
+// so a caller can retry a ServerError and *not* retry an AccessDeniedError.
+export model ServerError extends RpcError {
+    init(message, service, method, odooException) {
+        super(message, service, method, odooException)
+    }
+
+    task toString() { give "ServerError: " + self.message }
+}
+
 // ── classification ───────────────────────────────────────────────────────
 //
 // Odoo's JSON-RPC error looks like:
@@ -100,6 +113,12 @@ export task raiseFromOdooError(err, service, method) {
     detail = errorDetail(err)
     exceptionName = errorExceptionName(err)
 
+    when isDatabaseNotFound(detail) {
+        throw ServerError(detail + " -- check Odoo().db for a typo; this is the Postgres database name, not the site URL", service, method, exceptionName)
+    }
+    when exceptionName != nil and isServerFault(exceptionName) {
+        throw ServerError(detail, service, method, exceptionName)
+    }
     when exceptionName != nil and contains(exceptionName, "AccessError") {
         throw AccessDeniedError(detail, service, method, exceptionName)
     }
@@ -118,6 +137,24 @@ export task raiseFromOdooError(err, service, method) {
     throw RpcError(detail, service, method, exceptionName)
 }
 
+// psycopg2 / connection-layer failures: the database is down, unreachable, or
+// the name is wrong. None of these are fixed by changing the domain, fields
+// or model -- they're infrastructure problems, not application ones.
+task isServerFault(exceptionName) {
+    when contains(exceptionName, "psycopg2") { give true }
+    when contains(exceptionName, "OperationalError") { give true }
+    when contains(exceptionName, "InterfaceError") { give true }
+    give false
+}
+
+// The specific, extremely common case: `db` doesn't match any Postgres
+// database on the server. Worth its own check even though isServerFault()
+// already catches psycopg2.OperationalError, because the message here can
+// carry a useful hint that a generic connection failure can't.
+task isDatabaseNotFound(detail) {
+    give contains(detail, "does not exist") and contains(detail, "database")
+}
+
 task errorDetail(err) {
     when has_key(err, "data") and has_key(err["data"], "message") { give err["data"]["message"] }
     when has_key(err, "message") { give err["message"] }
@@ -128,3 +165,5 @@ task errorExceptionName(err) {
     when has_key(err, "data") and has_key(err["data"], "name") { give err["data"]["name"] }
     give nil
 }
+
+

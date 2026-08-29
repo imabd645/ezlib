@@ -1,0 +1,7 @@
+export task scan(items) {
+    num = 0
+    get raw in items {
+        num = num + 1
+    }
+    give num
+}

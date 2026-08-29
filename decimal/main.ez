@@ -23,6 +23,8 @@ export model Decimal {
     # float itself is already inexact -- 0.1 is not a tenth by the time it
     # reaches here. Prefer strings for money.
     init(value) {
+        try
+        {
         parsed = nil
         when value == nil { parsed = { "units": 0, "scale": 0 } }
         other {
@@ -41,6 +43,11 @@ export model Decimal {
         self.units = parsed["units"]
         self.scale = parsed["scale"]
         self.mode = "half-up"
+        }
+        catch ValueError e
+        {
+            out e.message
+        }
     }
 
     # Set the rounding mode used by division and rescaling. One of:
@@ -69,9 +76,17 @@ export model Decimal {
     }
 
     task coerce(value) {
-        t = typeOf(value)
-        when t == "model" or t == "instance" { give value }
-        give Decimal(value)
+        try
+        {
+            t = typeOf(value)
+            when t == "model" or t == "instance" { give value }
+            give Decimal(value) 
+        }
+        catch ValueError e 
+        {
+           throw e
+        }
+       
     }
 
     # Restates both operands at the finer of the two scales, so no information

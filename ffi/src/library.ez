@@ -17,13 +17,36 @@ use "errors.ez"
 use "function.ez"
 
 export model Library {
-    handle: any   // raw HMODULE (integer)
-    _cache: any   // dict: symbol name -> Function instance
+    handle: any    // raw HMODULE (integer)
+    _cache: any    // dict: symbol name -> Function instance
+    _closed: any   // true once close() has been called
 
     init(handle) {
         self.handle = handle
         self._cache = {}
+        self._closed = false
         give self
+    }
+
+    // Release the underlying OS handle (FreeLibrary/dlclose) and invalidate
+    // this Library. Safe to call more than once — later calls are a no-op.
+    //
+    // Any Function obtained from this Library holds a raw function pointer
+    // into the now-unmapped module; calling one after close() is undefined
+    // behavior at the native level, same as in ctypes/dlclose generally —
+    // this only guards *resolving new symbols*, not stale Function handles.
+    task close() {
+        when self._closed { give nil }
+        os_free_lib(self.handle)
+        self._closed = true
+        self.handle = 0
+        self._cache = {}
+        give nil
+    }
+
+    // Alias matching the ctypes-adjacent naming some scripts may expect.
+    task unload() {
+        give self.close()
     }
 
     // Resolve a named export from the DLL.
@@ -34,6 +57,9 @@ export model Library {
     // restype  — return type descriptor or bare string (optional)
     // argtypes — array of type descriptors (optional)
     task func(name, restype = nil, argtypes = nil) {
+        when self._closed {
+            throw FFIError("func: Library is closed — cannot resolve '" + str(name) + "'")
+        }
         nameStr = str(name)
 
         // Return cached instance so type annotations persist between calls

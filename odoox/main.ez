@@ -1,4 +1,4 @@
-// ============================================================================
+ // ============================================================================
 // odoox — an Odoo JSON-RPC client for EZ
 //
 //   use "odoox"
@@ -17,12 +17,70 @@
 //       .limit(10)
 //       .exec()
 //
+//   // multi-condition OR now wraps correctly: (a AND b) OR c, not (a OR b) AND c
+//   vips = session.read("res.partner")
+//       .condition("country_id=233")
+//       .condition("active=true")
+//       .OR("vip=true")
+//       .exec()
+//
+//   // new: in / not in / like / ilike / child_of / parent_of
+//   many = session.read("res.partner").condition("id in [87429, 8129, 12]").exec()
+//   named = session.read("res.partner").condition("name ilike 'acme%'").exec()
+//
+//   // new: context (lang, tz, active_test, allowed_company_ids, ...)
+//   archived = session.read("res.partner")
+//       .withContext({ "active_test": false })
+//       .condition("id=87429")
+//       .exec()
+//   // shorthand for the same thing:
+//   archived = session.read("res.partner").includeArchived().condition("id=87429").exec()
+//
+//   // session-wide defaults apply to every call made through this session
+//   session.withContext({ "lang": "en_US" })
+//
 //   session.write("res.partner")
 //       .value("name", "Updated Name")
 //       .condition("id=87429")
 //       .exec()
 //
 //   fields = session.inspect("res.partner")
+//
+//   // new: generic passthrough for anything that isn't plain CRUD
+//   session.call("res.partner", "action_archive", [[87429]])
+//
+//   // new: res.users group management -- add/remove keep existing groups,
+//   // setGroups replaces the whole list. userId defaults to the logged-in user.
+//   session.addGroup(80)                 // add group 80 to the current user
+//   session.addGroup([80, 12])           // add several at once
+//   session.removeGroup(80)              // remove group 80, keep the rest
+//   session.setGroups([80, 12])          // replace the entire group list
+//   session.getGroups()                  // -> [80, 12, 1, ...] (raw ids)
+//   session.getGroupDetails()            // -> [{id, name, category_id}, ...]
+//
+//   // new: delete-by-condition, mirrors write() -- resolves ids via search()
+//   // first unless you already have them
+//   session.delete("res.partner").condition("active=false").exec()
+//   session.delete("res.partner").ids([87429]).exec()
+//
+//   // new: name_search / copy / default_get wrappers
+//   session.nameSearch("res.partner", "acme")
+//   session.copy("res.partner", 87429, { "name": "Copy of Acme" })
+//   session.defaultGet("res.partner", ["name", "country_id"])
+//
+//   // create() already accepts either a single map (-> one id) or a list of
+//   // maps (-> a list of ids), same as Odoo's own create() does
+//   ids = session.create("res.partner", [{ "name": "A" }, { "name": "B" }])
+//
+//   // new: timeout + retry config (retries only apply to ServerError --
+//   // infra failures that are safe to retry, not access/validation errors)
+//   client.withTimeout(60000)
+//   client.withRetries(3)
+//
+//   // new: onchange, and binary/attachment helpers
+//   session.onchange("res.partner", { "name": "Acme" }, "name", { "name": "1" })
+//   attId = session.uploadAttachment("invoice.pdf", base64Data, "account.move", 42)
+//   data = session.readBinary("ir.attachment", attId, "datas")
 //
 // Talks to Odoo's classic /jsonrpc endpoint (service "common" for auth,
 // service "object" for execute_kw). No cookies, no web session -- every call
@@ -36,17 +94,43 @@ use "errors.ez"
 
 // ── condition parsing ───────────────────────────────────────────────────────
 //
-// "id=87429"   -> ["id", "=", 87429]
-// "age>=18"    -> ["age", ">=", 18]
-// "name='Bob'" -> ["name", "=", "Bob"]
+// "id=87429"          -> ["id", "=", 87429]
+// "age>=18"            -> ["age", ">=", 18]
+// "name='Bob'"         -> ["name", "=", "Bob"]
+// "id in [1, 2, 3]"    -> ["id", "in", [1, 2, 3]]
+// "name not in ['a']"  -> ["name", "not in", ["a"]]
+// "name ilike 'acme%'" -> ["name", "ilike", "acme%"]
 //
-// Longest operators are checked first so ">=" isn't mistaken for ">" followed
-// by a stray "=".
+// Word operators are matched first (padded with spaces, so they only trigger
+// on whole words -- "average_in_stock=5" never gets mistaken for an "in").
+// Longest symbol operators are checked first so ">=" isn't mistaken for ">"
+// followed by a stray "=".
 
 ODOOX_OPERATORS = [">=", "<=", "!=", "=", ">", "<"]
 
+// Multi-word forms first so "not in" isn't matched as a lone "in", etc.
+ODOOX_WORD_OPERATORS = [" not in ", " not like ", " not ilike ", " ilike ", " like ", " in ", " =ilike ", " =like ", " child_of ", " parent_of "]
+
 export task parseCondition(expr) {
     text = trim(str(expr))
+    padded = " " + text + " "
+
+    wordMatch = findWordOperator(padded)
+    when wordMatch != nil {
+        pos = wordMatch["pos"]
+        opPadded = wordMatch["opPadded"]
+        field = trim(substr(padded, 0, pos))
+        rawValue = trim(substr(padded, pos + len(opPadded), len(padded) - pos - len(opPadded)))
+        op = trim(opPadded)
+        when field == "" {
+            throw OdooxError(`odoox: condition "{expr}" has no field name`)
+        }
+        when op == "in" or op == "not in" or op == "child_of" or op == "parent_of" {
+            give [field, op, parseListLiteral(rawValue)]
+        }
+        give [field, op, coerceValue(rawValue)]
+    }
+
     op = nil
     at = -1
     get candidate in ODOOX_OPERATORS {
@@ -57,7 +141,7 @@ export task parseCondition(expr) {
         }
     }
     when op == nil {
-        throw OdooxError(`odoox: no operator (=, !=, >, >=, <, <=) found in condition "{expr}"`)
+        throw OdooxError(`odoox: no operator (=, !=, >, >=, <, <=, in, not in, like, ilike, child_of, parent_of) found in condition "{expr}"`)
     }
     field = trim(substr(text, 0, at))
     rawValue = trim(substr(text, at + len(op), len(text) - at - len(op)))
@@ -65,6 +149,19 @@ export task parseCondition(expr) {
         throw OdooxError(`odoox: condition "{expr}" has no field name`)
     }
     give [field, op, coerceValue(rawValue)]
+}
+
+// Leftmost whole-word operator across ODOOX_WORD_OPERATORS, or nil. `text`
+// must already be padded with a leading/trailing space so a match at either
+// edge of the real condition string is still detected.
+task findWordOperator(paddedText) {
+    get opPadded in ODOOX_WORD_OPERATORS {
+        pos = indexOf(paddedText, opPadded)
+        when pos >= 0 {
+            give { "pos": pos, "opPadded": opPadded }
+        }
+    }
+    give nil
 }
 
 task coerceValue(raw) {
@@ -100,22 +197,119 @@ task isNumericLiteral(raw) {
     give seenDigit
 }
 
+// Splits on top-level commas, ignoring commas inside '...' or "..." quotes.
+task splitTopLevel(text) {
+    parts = []
+    current = ""
+    inQuote = nil
+    i = 0
+    while i < len(text) {
+        c = substr(text, i, 1)
+        when inQuote != nil {
+            current = current + c
+            when c == inQuote { inQuote = nil }
+        }
+        other when c == "\"" or c == "'" {
+            inQuote = c
+            current = current + c
+        }
+        other when c == "," {
+            parts = parts + [trim(current)]
+            current = ""
+        }
+        other {
+            current = current + c
+        }
+        i = i + 1
+    }
+    when trim(current) != "" { parts = parts + [trim(current)] }
+    give parts
+}
+
+// "[1, 2, 3]", "('a','b')", or a bare "1,2,3" -> an EZ array of coerced
+// values. A single bare value with no brackets/commas becomes a one-item
+// array, so `id=87429` and `id in 87429` both do something sane.
+task parseListLiteral(raw) {
+    text = trim(raw)
+    when len(text) >= 2 {
+        first = substr(text, 0, 1)
+        last = substr(text, len(text) - 1, 1)
+        when (first == "[" and last == "]") or (first == "(" and last == ")") {
+            inner = substr(text, 1, len(text) - 2)
+            when trim(inner) == "" { give [] }
+            parts = splitTopLevel(inner)
+            result = []
+            get p in parts { result = result + [coerceValue(p)] }
+            give result
+        }
+    }
+    when contains(text, ",") {
+        parts = splitTopLevel(text)
+        result = []
+        get p in parts { result = result + [coerceValue(p)] }
+        give result
+    }
+    give [coerceValue(text)]
+}
+
 // ── domain building ─────────────────────────────────────────────────────────
 //
 // Odoo domains are flat prefix (polish) notation: adjacent leaves are
 // implicitly AND'ed, and "|" prefixes the next two complete expressions to OR
-// them. Because the domain built so far is always itself one complete
-// expression, ANDing a new term is a plain append, and ORing a new term is
-// ["|"] + existing + [term] -- which OR's the *whole* accumulated condition
-// with the new one, matching what `.condition(a).OR(b)` reads as.
+// them.
+//
+// The accumulated domain is tracked alongside a count of how many top-level
+// (implicitly-AND'ed) expressions it currently holds. That count is what lets
+// OR() combine correctly once more than one .condition() has been chained:
+// combining N leftover top-level expressions into a single one needs
+// (N - 1) explicit "&" operators prepended, or "|" will only grab the first
+// two of them and leave the rest dangling as an implicit AND on the outside
+// -- turning `.condition(a).condition(b).OR(c)` into `(a OR b) AND c` instead
+// of the `(a AND b) OR c` the chain reads as.
 
-export task domainAnd(domain, term) {
-    give domain + [term]
+export task domainAnd(domain, count, term) {
+    give { "domain": domain + [term], "count": count + 1 }
 }
 
-export task domainOr(domain, term) {
-    when len(domain) == 0 { give [term] }
-    give ["|"] + domain + [term]
+export task domainOr(domain, count, term) {
+    when count == 0 {
+        give { "domain": [term], "count": 1 }
+    }
+    wrapped = domainWrap(domain, count)
+    give { "domain": ["|"] + wrapped + [term], "count": 1 }
+}
+
+// Wraps `domain` (currently `count` implicitly-AND'ed top-level expressions)
+// into a single complete expression by prepending (count - 1) "&" operators.
+task domainWrap(domain, count) {
+    when count <= 1 { give domain }
+    prefix = []
+    i = 1
+    while i < count {
+        prefix = prefix + ["&"]
+        i = i + 1
+    }
+    give prefix + domain
+}
+
+task mergeMaps(base, overrides) {
+    result = {}
+    get k in keys(base) { result[k] = base[k] }
+    get k in keys(overrides) { result[k] = overrides[k] }
+    give result
+}
+
+// A group id (or userId) can be passed either bare (80) or as a list
+// ([80, 12]) -- anything that supports len() is treated as a list, anything
+// that doesn't (a plain number or string) is wrapped into a single-item one.
+task normalizeIdList(x) {
+    try {
+        n = len(x)
+        give x
+    }
+    catch (Exception e) {
+        give [x]
+    }
 }
 
 // ── JSON-RPC transport ──────────────────────────────────────────────────────
@@ -127,15 +321,24 @@ task nextRpcId() {
     give _odooxRpcId
 }
 
-task rpcCall(http, url, service, method, args) {
+task rpcCall(http, url, service, method, args, retries = 0) {
     payload = {
         "jsonrpc": "2.0",
         "method": "call",
         "params": { "service": service, "method": method, "args": args },
         "id": nextRpcId()
     }
-    r = http.post(url, { "json": payload }).raiseForStatus()
-    give rpcUnwrap(r, service, method)
+    attempt = 0
+    while attempt <= retries {
+        try {
+            r = http.post(url, { "json": payload }).raiseForStatus()
+            give rpcUnwrap(r, service, method)
+        }
+        catch (ServerError e) {
+            attempt = attempt + 1
+            when attempt > retries { throw e }
+        }
+    }
 }
 
 task rpcUnwrap(r, service, method) {
@@ -156,7 +359,27 @@ export model Odoo {
         self.email = nil
         self.pass = nil
         self.uid = nil
+        self.retries = 0
         self.http = Http().withTimeout(30000)
+    }
+
+    // Override the default 30s request timeout (in ms).
+    //   client.withTimeout(60000)
+    task withTimeout(ms) {
+        self.http = self.http.withTimeout(ms)
+        give self
+    }
+
+    // How many times to retry a call after a ServerError (infra-layer
+    // failure -- wrong db, Postgres down, unreachable) before giving up.
+    // Retries immediately, no backoff delay. Defaults to 0 (no retry).
+    // Only ServerError is retried; everything else -- AccessDeniedError,
+    // ValidationError, a plain RpcError -- means Odoo answered and your
+    // call was wrong, so retrying it would just fail the same way again.
+    //   client.withRetries(3)
+    task withRetries(n) {
+        self.retries = n
+        give self
     }
 
     task rpcUrl() {
@@ -174,7 +397,7 @@ export model Odoo {
         when self.db == nil or self.email == nil or self.pass == nil {
             throw OdooxError("odoox: db, email and pass must all be set before login()")
         }
-        result = rpcCall(self.http, self.rpcUrl(), "common", "login", [self.db, self.email, self.pass])
+        result = rpcCall(self.http, self.rpcUrl(), "common", "login", [self.db, self.email, self.pass], self.retries)
         when result == false or result == nil {
             throw AuthenticationError(`odoox: login failed for {self.email} on database "{self.db}" -- check url, db, email, pass`)
         }
@@ -189,11 +412,34 @@ export model Session {
 
     init(odoo) {
         self.odoo = odoo
+        self.context = {}
+    }
+
+    // Session-wide default context (lang, tz, allowed_company_ids, ...),
+    // merged into every call made through this session. Per-query
+    // .withContext(...) values win over these on key conflicts.
+    task withContext(ctx) {
+        self.context = mergeMaps(self.context, ctx)
+        give self
     }
 
     task callKw(modelName, method, args, kwargs) {
-        fullArgs = [self.odoo.db, self.odoo.uid, self.odoo.pass, modelName, method, args, kwargs]
-        give rpcCall(self.odoo.http, self.odoo.rpcUrl(), "object", "execute_kw", fullArgs)
+        finalKwargs = mergeMaps(kwargs, {})
+        when len(keys(self.context)) > 0 {
+            existingContext = {}
+            when has_key(kwargs, "context") { existingContext = kwargs["context"] }
+            finalKwargs["context"] = mergeMaps(self.context, existingContext)
+        }
+        fullArgs = [self.odoo.db, self.odoo.uid, self.odoo.pass, modelName, method, args, finalKwargs]
+        give rpcCall(self.odoo.http, self.odoo.rpcUrl(), "object", "execute_kw", fullArgs, self.odoo.retries)
+    }
+
+    // Generic passthrough for anything that isn't plain CRUD -- workflow
+    // buttons, action_* methods, message_post, custom model methods, etc.
+    //   session.call("res.partner", "action_archive", [[87429]])
+    //   session.call("sale.order", "action_confirm", [[12]], { "context": {...} })
+    task call(modelName, method, args=[], kwargs = {}) {
+        give self.callKw(modelName, method, args, kwargs)
     }
 
     // session.read("res.partner", ["name","email"])   -- explicit field list
@@ -212,18 +458,88 @@ export model Session {
         give WriteQuery(self, modelName)
     }
 
-    task create(modelName, values) {
-        give self.callKw(modelName, "create", [values], {})
+    task create(modelName, values, context = nil) {
+        kwargs = {}
+        when context != nil { kwargs["context"] = context }
+        give self.callKw(modelName, "create", [values], kwargs)
     }
 
-    task unlink(modelName, ids) {
-        give self.callKw(modelName, "unlink", [ids], {})
+    task unlink(modelName, ids, context = nil) {
+        kwargs = {}
+        when context != nil { kwargs["context"] = context }
+        give self.callKw(modelName, "unlink", [ids], kwargs)
     }
 
-    task count(modelName, conditionExpr = nil) {
+    // session.delete("res.partner").condition("active=false").exec()
+    //
+    // Like write(), but for deletion: resolves .condition(...)/.OR(...) with
+    // a search() first, then unlink()s whatever matched. If you already have
+    // ids, session.unlink(modelName, ids) skips the search entirely.
+    task delete(modelName) {
+        give DeleteQuery(self, modelName)
+    }
+
+    // session.nameSearch("res.partner", "acme")
+    // session.nameSearch("res.partner", "acme", [["active", "=", true]], "ilike", 20)
+    // -> [[id, displayName], ...], same shape Odoo's own name_search returns.
+    task nameSearch(modelName, term = "", args = [], operator = "ilike", limit = 100) {
+        kwargs = { "name": term, "args": args, "operator": operator, "limit": limit }
+        give self.callKw(modelName, "name_search", [], kwargs)
+    }
+
+    // session.copy("res.partner", 87429)                      -- duplicate as-is
+    // session.copy("res.partner", 87429, { "name": "Copy" })  -- override fields
+    // -> id of the new record
+    task copy(modelName, id, defaults = nil) {
+        args = []
+        when defaults != nil { args = [defaults] }
+        give self.callKw(modelName, "copy", [id] + args, {})
+    }
+
+    // session.defaultGet("res.partner", ["name", "country_id"])
+    // -> the default values Odoo would prefill on a new record's form
+    task defaultGet(modelName, fields) {
+        give self.callKw(modelName, "default_get", [fields], {})
+    }
+
+    // session.onchange("res.partner", { "name": "Acme" }, "name", { "name": "1" })
+    // Wraps Odoo's onchange RPC: given a partial values map and the field
+    // that just changed, returns { "value": {...}, "warning": {...} } the
+    // way a form view would react. `ids` defaults to [] (new/unsaved
+    // record). `fieldsSpec` mirrors the onchange spec a view arch sends --
+    // a map of field name -> trigger spec (commonly just "1" per field).
+    task onchange(modelName, values, fieldName, fieldsSpec, ids = []) {
+        give self.callKw(modelName, "onchange", [ids, values, fieldName, fieldsSpec], {})
+    }
+
+    // session.uploadAttachment("invoice.pdf", base64Data)
+    // session.uploadAttachment("invoice.pdf", base64Data, "account.move", 42, "application/pdf")
+    // -> new ir.attachment id. `base64Data` is the file content already
+    // base64-encoded -- odoox doesn't encode it for you.
+    task uploadAttachment(name, base64Data, resModel = nil, resId = nil, mimetype = nil) {
+        values = { "name": name, "datas": base64Data }
+        when resModel != nil { values["res_model"] = resModel }
+        when resId != nil { values["res_id"] = resId }
+        when mimetype != nil { values["mimetype"] = mimetype }
+        give self.create("ir.attachment", values)
+    }
+
+    // session.readBinary("ir.attachment", 501, "datas") -> base64 string or nil
+    // Convenience for pulling a single binary/base64 field without writing
+    // out a full .read() call -- works on any model with a binary field,
+    // not just ir.attachment.
+    task readBinary(modelName, id, fieldName) {
+        rows = self.callKw(modelName, "read", [[id], [fieldName]], {})
+        when len(rows) == 0 { give nil }
+        give rows[0][fieldName]
+    }
+
+    task count(modelName, conditionExpr = nil, context = nil) {
         domain = []
-        when conditionExpr != nil { domain = domainAnd(domain, parseCondition(conditionExpr)) }
-        give self.callKw(modelName, "search_count", [domain], {})
+        when conditionExpr != nil { domain = domainAnd([], 0, parseCondition(conditionExpr))["domain"] }
+        kwargs = {}
+        when context != nil { kwargs["context"] = context }
+        give self.callKw(modelName, "search_count", [domain], kwargs)
     }
 
     // session.inspect("res.partner") -> { fieldName: { type, string, required, ... } }
@@ -233,6 +549,65 @@ export model Session {
             wanted = ["string", "type", "required", "readonly", "relation", "help", "selection"]
         }
         give self.callKw(modelName, "fields_get", [], { "attributes": wanted })
+    }
+
+    // ── res.users groups_id helpers ─────────────────────────────────────
+    //
+    // res.users.groups_id is a many2many, so a plain write() replaces the
+    // *entire* list. These use Odoo's x2many link/unlink commands instead,
+    // so adding or removing a group never disturbs the groups already there.
+    // userId defaults to the currently logged-in user (self.odoo.uid) when
+    // omitted, since that's almost always what "the current user" means.
+
+    // session.addGroup(80)              -- add one group to the current user
+    // session.addGroup([80, 12])        -- add several groups at once
+    // session.addGroup(80, 47)          -- add one group to user id 47
+    task addGroup(groupIds, userId = nil) {
+        give self.applyGroupCommand(groupIds, userId, 4)
+    }
+
+    // session.removeGroup(80)           -- remove one group from the current user
+    // session.removeGroup([80, 12], 47) -- remove several groups from user id 47
+    task removeGroup(groupIds, userId = nil) {
+        give self.applyGroupCommand(groupIds, userId, 3)
+    }
+
+    // session.setGroups([80, 12])       -- *replace* the current user's entire
+    //                                       group list with exactly these ids
+    task setGroups(groupIds, userId = nil) {
+        ids = normalizeIdList(groupIds)
+        targetUserId = userId
+        when targetUserId == nil { targetUserId = self.odoo.uid }
+        give self.callKw("res.users", "write", [[targetUserId], { "groups_id": [[6, 0, ids]] }], {})
+    }
+
+    task applyGroupCommand(groupIds, userId, commandCode) {
+        ids = normalizeIdList(groupIds)
+        targetUserId = userId
+        when targetUserId == nil { targetUserId = self.odoo.uid }
+        commands = []
+        get gid in ids { commands = commands + [[commandCode, gid]] }
+        give self.callKw("res.users", "write", [[targetUserId], { "groups_id": commands }], {})
+    }
+
+    // session.getGroups()      -- raw group ids for the current user
+    // session.getGroups(47)    -- raw group ids for user id 47
+    task getGroups(userId = nil) {
+        targetUserId = userId
+        when targetUserId == nil { targetUserId = self.odoo.uid }
+        rows = self.callKw("res.users", "read", [[targetUserId], ["groups_id"]], {})
+        when len(rows) == 0 { give [] }
+        give rows[0]["groups_id"]
+    }
+
+    // session.getGroupDetails()  -> [{ id, name, category_id }, ...] for the
+    // current user's groups (fetches res.groups rows, not just bare ids).
+    task getGroupDetails(userId = nil, fields = nil) {
+        ids = self.getGroups(userId)
+        when len(ids) == 0 { give [] }
+        wantedFields = fields
+        when wantedFields == nil { wantedFields = ["name", "category_id"] }
+        give self.callKw("res.groups", "search_read", [[["id", "in", ids]]], { "fields": wantedFields })
     }
 }
 
@@ -245,18 +620,24 @@ export model ReadQuery {
         self.modelName = modelName
         self.fields = fields
         self.domain = []
+        self.domainCount = 0
         self.limitCount = nil
         self.offsetCount = 0
         self.orderStr = nil
+        self.queryContext = {}
     }
 
     task condition(expr) {
-        self.domain = domainAnd(self.domain, parseCondition(expr))
+        result = domainAnd(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
         give self
     }
 
     task OR(expr) {
-        self.domain = domainOr(self.domain, parseCondition(expr))
+        result = domainOr(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
         give self
     }
 
@@ -275,11 +656,25 @@ export model ReadQuery {
         give self
     }
 
+    // Per-query context (merged over the session's default context).
+    //   session.read("res.partner").withContext({ "lang": "fr_FR" })
+    task withContext(ctx) {
+        self.queryContext = mergeMaps(self.queryContext, ctx)
+        give self
+    }
+
+    // Shorthand for the single most common context override: including
+    // archived (active=false) records, which Odoo excludes by default.
+    task includeArchived() {
+        give self.withContext({ "active_test": false })
+    }
+
     task exec() {
         kwargs = { "offset": self.offsetCount }
         when self.fields != nil { kwargs["fields"] = self.fields }
         when self.limitCount != nil { kwargs["limit"] = self.limitCount }
         when self.orderStr != nil { kwargs["order"] = self.orderStr }
+        when len(keys(self.queryContext)) > 0 { kwargs["context"] = self.queryContext }
         give self.session.callKw(self.modelName, "search_read", [self.domain], kwargs)
     }
 
@@ -300,7 +695,9 @@ export model WriteQuery {
         self.modelName = modelName
         self.values = {}
         self.domain = []
+        self.domainCount = 0
         self.explicitIds = nil
+        self.queryContext = {}
     }
 
     task value(field, val) {
@@ -309,12 +706,16 @@ export model WriteQuery {
     }
 
     task condition(expr) {
-        self.domain = domainAnd(self.domain, parseCondition(expr))
+        result = domainAnd(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
         give self
     }
 
     task OR(expr) {
-        self.domain = domainOr(self.domain, parseCondition(expr))
+        result = domainOr(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
         give self
     }
 
@@ -325,19 +726,94 @@ export model WriteQuery {
         give self
     }
 
+    // Context applied to both the search-for-ids lookup and the write call
+    // (e.g. .includeArchived() so a condition can also match archived rows).
+    task withContext(ctx) {
+        self.queryContext = mergeMaps(self.queryContext, ctx)
+        give self
+    }
+
+    task includeArchived() {
+        give self.withContext({ "active_test": false })
+    }
+
     task exec() {
         when len(keys(self.values)) == 0 {
             throw OdooxError("odoox: write() needs at least one .value(field, val) before exec()")
         }
+        callKwargs = {}
+        when len(keys(self.queryContext)) > 0 { callKwargs["context"] = self.queryContext }
+
         targetIds = nil
         when self.explicitIds != nil { targetIds = self.explicitIds }
         other {
             when len(self.domain) == 0 {
                 throw OdooxError("odoox: write() needs .condition(...) or .ids([...]) before exec() -- refusing to write every row")
             }
-            targetIds = self.session.callKw(self.modelName, "search", [self.domain], {})
+            targetIds = self.session.callKw(self.modelName, "search", [self.domain], callKwargs)
         }
+        when not targetIds { give false }
         when len(targetIds) == 0 { give false }
-        give self.session.callKw(self.modelName, "write", [targetIds, self.values], {})
+        give self.session.callKw(self.modelName, "write", [targetIds, self.values], callKwargs)
+    }
+}
+
+// ── DeleteQuery — chainable search + unlink builder ─────────────────────────
+
+export model DeleteQuery {
+
+    init(session, modelName) {
+        self.session = session
+        self.modelName = modelName
+        self.domain = []
+        self.domainCount = 0
+        self.explicitIds = nil
+        self.queryContext = {}
+    }
+
+    task condition(expr) {
+        result = domainAnd(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
+        give self
+    }
+
+    task OR(expr) {
+        result = domainOr(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
+        give self
+    }
+
+    // Deletes directly by known ids, skipping the search.
+    task ids(idList) {
+        self.explicitIds = idList
+        give self
+    }
+
+    task withContext(ctx) {
+        self.queryContext = mergeMaps(self.queryContext, ctx)
+        give self
+    }
+
+    task includeArchived() {
+        give self.withContext({ "active_test": false })
+    }
+
+    task exec() {
+        callKwargs = {}
+        when len(keys(self.queryContext)) > 0 { callKwargs["context"] = self.queryContext }
+
+        targetIds = nil
+        when self.explicitIds != nil { targetIds = self.explicitIds }
+        other {
+            when len(self.domain) == 0 {
+                throw OdooxError("odoox: delete() needs .condition(...) or .ids([...]) before exec() -- refusing to delete every row")
+            }
+            targetIds = self.session.callKw(self.modelName, "search", [self.domain], callKwargs)
+        }
+        when not targetIds { give false }
+        when len(targetIds) == 0 { give false }
+        give self.session.callKw(self.modelName, "unlink", [targetIds], callKwargs)
     }
 }
