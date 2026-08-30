@@ -14,8 +14,8 @@ ez install postgres
 ez install httpx text cron
 ```
 
-Packages install into the shared library root — `C:\ezlib` by default, or
-wherever `EZLIB_PATH` points — so the compiler resolves `use "postgres"` from
+Packages install into the shared library root — in lib folder relative to interpreter by default
+the compiler resolves `use "postgres"` from
 there without any per-project setup. Dependencies come down with the package,
 and `ez.lock` records the exact versions.
 
@@ -231,13 +231,7 @@ A package needs a `package.ez` manifest with `name`, `version`, `main` and
 `description`. Published versions are immutable — to change something, publish
 a new version.
 
-Two things worth knowing before writing EZ library code, both of which cause
-silent breakage rather than an error:
 
-- Assigning to a **builtin** name (`num = 0`) replaces it for the whole
-  process, so every later `num(...)` fails.
-- Assigning to a name that matches a **task declared earlier in the same file**
-  does the same to that task. A task declared *below* the assignment is safe.
 
 ## License
 
