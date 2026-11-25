@@ -1,26 +1,26 @@
-# ============================================================================
-# text — the string work every program ends up writing
-#
-#   use "text"
-#
-#   slug("Héllo, World!")             -> "hello-world"
-#   truncate("a long sentence", 10)   -> "a long se…"
-#   wrap(paragraph, 72)
-#   snakeCase("userFirstName")        -> "user_first_name"
-#   similarity("kitten", "sitting")   -> 0.571…
-#
-# Everything that talks about a length or a position means CHARACTERS, not
-# bytes. EZ's `len()` counts bytes, so `substr(name, 0, 10)` on a name with an
-# accent in it cuts a character in half; that class of bug is why this package
-# exists rather than everyone writing these six functions again.
-# ============================================================================
+// ============================================================================
+// text — the string work every program ends up writing
+//
+//   use "text"
+//
+//   slug("Héllo, World!")             -> "hello-world"
+//   truncate("a long sentence", 10)   -> "a long se…"
+//   wrap(paragraph, 72)
+//   snakeCase("userFirstName")        -> "user_first_name"
+//   similarity("kitten", "sitting")   -> 0.571…
+//
+// Everything that talks about a length or a position means CHARACTERS, not
+// bytes. EZ's `len()` counts bytes, so `substr(name, 0, 10)` on a name with an
+// accent in it cuts a character in half; that class of bug is why this package
+// exists rather than everyone writing these six functions again.
+// ============================================================================
 
 use "text/unicode.ez"
 
-# ── trimming and whitespace ─────────────────────────────────────────────────
+// ── trimming and whitespace ─────────────────────────────────────────────────
 
-# Collapses every run of whitespace to one space and trims the ends. What you
-# want before storing anything a person typed.
+// Collapses every run of whitespace to one space and trims the ends. What you
+// want before storing anything a person typed.
 export task squish(text) {
     result = ""
     spaced = false
@@ -69,8 +69,8 @@ export task stripSuffix(text, suffix) {
     give body
 }
 
-# Removes the common leading indentation, so a block quoted inside indented
-# code comes out flush without disturbing its internal structure.
+// Removes the common leading indentation, so a block quoted inside indented
+// code comes out flush without disturbing its internal structure.
 export task dedent(text) {
     rows = lines(text)
     smallest = -1
@@ -103,7 +103,7 @@ export task indent(text, spaces) {
     prefix = repeatText(" ", spaces)
     padded = []
     get row in lines(text) {
-        # Indenting a blank line just leaves trailing whitespace behind.
+        // Indenting a blank line just leaves trailing whitespace behind.
         when trim(row) == "" { push(padded, row) }
         other { push(padded, prefix + row) }
     }
@@ -116,7 +116,7 @@ export task repeatText(text, times) {
     give result
 }
 
-# ── length ──────────────────────────────────────────────────────────────────
+// ── length ──────────────────────────────────────────────────────────────────
 
 export task padStart(text, width, filler) {
     pad = filler
@@ -145,8 +145,8 @@ export task center(text, width, filler) {
     give body
 }
 
-# `width` counts characters including the suffix, so the result never exceeds
-# it -- a truncation that overflows its column is worse than no truncation.
+// `width` counts characters including the suffix, so the result never exceeds
+// it -- a truncation that overflows its column is worse than no truncation.
 export task truncate(text, width, suffix = "…") {
     body = str(text)
     when charCount(body) <= width { give body }
@@ -156,7 +156,7 @@ export task truncate(text, width, suffix = "…") {
     give charSlice(body, 0, room) + tail
 }
 
-# Cuts on a word boundary instead of mid-word.
+// Cuts on a word boundary instead of mid-word.
 export task truncateWords(text, width, suffix = "…") {
     body = str(text)
     when charCount(body) <= width { give body }
@@ -178,10 +178,10 @@ task lastSpaceIn(text) {
     give at
 }
 
-# ── wrapping ────────────────────────────────────────────────────────────────
+// ── wrapping ────────────────────────────────────────────────────────────────
 
-# Greedy word wrap. A word longer than the width is broken rather than allowed
-# to overflow -- a URL in a paragraph should not push the whole block out.
+// Greedy word wrap. A word longer than the width is broken rather than allowed
+// to overflow -- a URL in a paragraph should not push the whole block out.
 export task wrap(text, width) {
     when width < 1 { throw Exception("text: a wrap width must be at least 1") }
     wrapped = []
@@ -214,10 +214,10 @@ export task wrap(text, width) {
     give join(wrapped, "\n")
 }
 
-# ── case ────────────────────────────────────────────────────────────────────
+// ── case ────────────────────────────────────────────────────────────────────
 
-# The one function the others are built on: any of camelCase, snake_case,
-# kebab-case, "Title Case" or "SCREAMING_SNAKE" into its component words.
+// The one function the others are built on: any of camelCase, snake_case,
+// kebab-case, "Title Case" or "SCREAMING_SNAKE" into its component words.
 export task splitWords(text) {
     body = str(text)
     found = []
@@ -230,8 +230,8 @@ export task splitWords(text) {
             current = ""
         }
         other {
-            # A lower-to-upper transition is a word boundary in camelCase, but
-            # "HTTPServer" must come out as HTTP + Server, not H+T+T+P+Server.
+            // A lower-to-upper transition is a word boundary in camelCase, but
+            // "HTTPServer" must come out as HTTP + Server, not H+T+T+P+Server.
             startsWord = isUpper(ch) and previous != "" and
                          (isLower(previous) or isDigit(previous))
             when startsWord {
@@ -246,8 +246,8 @@ export task splitWords(text) {
     give splitRuns(found)
 }
 
-# "HTTPServer" arrives here as one run; the acronym ends where the next
-# capitalised word begins.
+// "HTTPServer" arrives here as one run; the acronym ends where the next
+// capitalised word begins.
 task splitRuns(pieces) {
     result = []
     get piece in pieces {
@@ -307,15 +307,15 @@ export task titleCase(text) {
     give join(pieces, " ")
 }
 
-# Only the first letter, leaving the rest as typed -- names and acronyms in the
-# middle of a sentence should not be flattened.
+// Only the first letter, leaving the rest as typed -- names and acronyms in the
+// middle of a sentence should not be flattened.
 export task sentenceCase(text) {
     body = trim(str(text))
     when body == "" { give "" }
     give upper(charAt(body, 0)) + charSlice(body, 1, charCount(body) - 1)
 }
 
-# "user_first_name" or "userFirstName" into "User first name".
+// "user_first_name" or "userFirstName" into "User first name".
 export task humanise(text) {
     pieces = splitWords(text)
     when len(pieces) == 0 { give "" }
@@ -326,10 +326,10 @@ export task humanise(text) {
 
 export task humanize(text) { give humanise(text) }
 
-# ── slugs ───────────────────────────────────────────────────────────────────
+// ── slugs ───────────────────────────────────────────────────────────────────
 
-# Accented Latin letters folded to ASCII, so "Crème Brûlée" becomes
-# "creme-brulee" rather than losing the words entirely.
+// Accented Latin letters folded to ASCII, so "Crème Brûlée" becomes
+// "creme-brulee" rather than losing the words entirely.
 TRANSLITERATIONS = {
     "à": "a", "á": "a", "â": "a", "ã": "a", "ä": "a", "å": "a", "ā": "a", "ă": "a", "ą": "a",
     "è": "e", "é": "e", "ê": "e", "ë": "e", "ē": "e", "ĕ": "e", "ė": "e", "ę": "e", "ě": "e",
@@ -341,9 +341,9 @@ TRANSLITERATIONS = {
     "ł": "l", "đ": "d", "ď": "d", "ť": "t", "ř": "r", "ğ": "g",
     "æ": "ae", "œ": "oe", "ß": "ss", "þ": "th", "ð": "d",
 
-    # The upper-case forms have to be listed too. EZ's `lower()` only folds
-    # ASCII, so "CAFÉ" arrives here as "cafÉ" -- without these, the É would be
-    # dropped as unmappable and the slug would come out "caf".
+    // The upper-case forms have to be listed too. EZ's `lower()` only folds
+    // ASCII, so "CAFÉ" arrives here as "cafÉ" -- without these, the É would be
+    // dropped as unmappable and the slug would come out "caf".
     "À": "a", "Á": "a", "Â": "a", "Ã": "a", "Ä": "a", "Å": "a", "Ā": "a", "Ă": "a", "Ą": "a",
     "È": "e", "É": "e", "Ê": "e", "Ë": "e", "Ē": "e", "Ĕ": "e", "Ė": "e", "Ę": "e", "Ě": "e",
     "Ì": "i", "Í": "i", "Î": "i", "Ï": "i", "Ī": "i", "Į": "i", "İ": "i",
@@ -358,11 +358,11 @@ TRANSLITERATIONS = {
     "©": "c", "®": "r"
 }
 
-# A URL-safe, filename-safe identifier. Lower case, ASCII, single hyphens, no
-# leading or trailing hyphen.
+// A URL-safe, filename-safe identifier. Lower case, ASCII, single hyphens, no
+// leading or trailing hyphen.
 export task slug(text, separator = "-") {
-    # Folded before lowering, not after: the table carries both cases because
-    # `lower()` cannot fold anything outside ASCII.
+    // Folded before lowering, not after: the table carries both cases because
+    // `lower()` cannot fold anything outside ASCII.
     folded = ""
     get ch in chars(str(text)) {
         when has_key(TRANSLITERATIONS, ch) { folded = folded + TRANSLITERATIONS[ch] }
@@ -372,16 +372,16 @@ export task slug(text, separator = "-") {
     result = ""
     lastWasSeparator = true
     get ch in chars(folded) {
-        # An apostrophe disappears rather than separating: "Tom's Diner" is
-        # "toms-diner", not "tom-s-diner".
+        // An apostrophe disappears rather than separating: "Tom's Diner" is
+        // "toms-diner", not "tom-s-diner".
         when ch == "'" or ch == "’" { skip }
         keep = indexOf("abcdefghijklmnopqrstuvwxyz0123456789", ch) >= 0
         when keep {
             result = result + ch
             lastWasSeparator = false
         }
-        # A run of anything else collapses to one separator, so "a -- b" is
-        # "a-b" and not "a----b".
+        // A run of anything else collapses to one separator, so "a -- b" is
+        // "a-b" and not "a----b".
         other when lastWasSeparator == false {
             result = result + separator
             lastWasSeparator = true
@@ -390,10 +390,10 @@ export task slug(text, separator = "-") {
     give stripSuffix(result, separator)
 }
 
-# ── redaction ───────────────────────────────────────────────────────────────
+// ── redaction ───────────────────────────────────────────────────────────────
 
-# Leaves enough to tell two values apart and not enough to use one. For
-# printing a token or a card number.
+// Leaves enough to tell two values apart and not enough to use one. For
+// printing a token or a card number.
 export task mask(text, visible = 4, filler = "*") {
     body = str(text)
     total = charCount(body)
@@ -408,7 +408,7 @@ export task maskEmail(address) {
     name = substr(body, 0, at)
     domain = substr(body, at, len(body) - at)
     when charCount(name) <= 1 { give repeatText("*", charCount(name)) + domain }
-    give charAt(name, 0) + repeatText("*", charCount(name) - 1) + domain
+    give `{charAt(name, 0)}{repeatText("*", charCount(name) - 3)}{name[len(name)-1]}{name[len(name)-2]}{domain}`
 }
 
 export task initials(name, limit = 2) {
@@ -419,7 +419,7 @@ export task initials(name, limit = 2) {
     give join(letters, "")
 }
 
-# ── counting and comparing ──────────────────────────────────────────────────
+// ── counting and comparing ──────────────────────────────────────────────────
 
 export task countOccurrences(text, needle) {
     when needle == nil or needle == "" { give 0 }
@@ -436,16 +436,16 @@ export task countOccurrences(text, needle) {
     give total
 }
 
-# Levenshtein distance in characters: how many single-character edits turn one
-# string into the other.
+// Levenshtein distance in characters: how many single-character edits turn one
+// string into the other.
 export task editDistance(a, b) {
     left = chars(str(a))
     right = chars(str(b))
     when len(left) == 0 { give len(right) }
     when len(right) == 0 { give len(left) }
 
-    # Only the previous row is needed, so this is O(len(right)) memory rather
-    # than the full matrix -- which matters when comparing paragraphs.
+    // Only the previous row is needed, so this is O(len(right)) memory rather
+    // than the full matrix -- which matters when comparing paragraphs.
     previous = []
     repeat j = 0 to len(right) { push(previous, j) }
 
@@ -464,7 +464,7 @@ export task editDistance(a, b) {
     give previous[len(right)]
 }
 
-# 0 for nothing in common, 1 for identical. Useful for "did you mean…".
+// 0 for nothing in common, 1 for identical. Useful for "did you mean…".
 export task similarity(a, b) {
     left = str(a)
     right = str(b)
@@ -475,8 +475,8 @@ export task similarity(a, b) {
     give (longest - editDistance(left, right)) / longest
 }
 
-# The closest of `options` to `text`, or nil when nothing is close enough.
-# For turning "instal" into "did you mean install?".
+// The closest of `options` to `text`, or nil when nothing is close enough.
+// For turning "instal" into "did you mean install?".
 export task closestMatch(text, options, threshold = 0.6) {
     best = nil
     bestScore = 0
@@ -491,7 +491,7 @@ export task closestMatch(text, options, threshold = 0.6) {
     give best
 }
 
-# ── numbers and words ───────────────────────────────────────────────────────
+// ── numbers and words ───────────────────────────────────────────────────────
 
 IRREGULAR_PLURALS = {
     "person": "people", "child": "children", "man": "men", "woman": "women",
@@ -509,7 +509,7 @@ export task pluralise(word, count = 2) {
     when count == 1 { give body }
     key = lower(body)
     when has_key(IRREGULAR_PLURALS, key) { give matchCase(body, IRREGULAR_PLURALS[key]) }
-    # -y after a consonant becomes -ies, but "day" is "days".
+    // -y after a consonant becomes -ies, but "day" is "days".
     when endsWith(key, "y") and charCount(key) > 1 {
         beforeY = charAt(key, charCount(key) - 2)
         when indexOf("aeiou", beforeY) < 0 {
@@ -531,13 +531,13 @@ task matchCase(original, replacement) {
     give replacement
 }
 
-# "1 file" / "2 files", which is the actual thing people want a pluraliser for.
+// "1 file" / "2 files", which is the actual thing people want a pluraliser for.
 export task countOf(count, word) { give str(count) + " " + pluralise(word, count) }
 
 export task ordinal(n) {
     whole = floor(n)
     suffix = "th"
-    # 11th, 12th and 13th are the exceptions to the 1st/2nd/3rd rule.
+    // 11th, 12th and 13th are the exceptions to the 1st/2nd/3rd rule.
     when whole % 100 < 11 or whole % 100 > 13 {
         when whole % 10 == 1 { suffix = "st" }
         other when whole % 10 == 2 { suffix = "nd" }
@@ -546,12 +546,12 @@ export task ordinal(n) {
     give str(whole) + suffix
 }
 
-# "a" or "an", by sound as far as the spelling allows.
+// "a" or "an", by sound as far as the spelling allows.
 export task article(word) {
     body = lower(trim(str(word)))
     when body == "" { give "a" }
     first = charAt(body, 0)
-    # The common cases where the spelling and the sound disagree.
+    // The common cases where the spelling and the sound disagree.
     get exception in ["hour", "honest", "honour", "honor", "heir"] {
         when startsWith(body, exception) { give "an" }
     }
@@ -562,9 +562,9 @@ export task article(word) {
     give "a"
 }
 
-# ── lists ───────────────────────────────────────────────────────────────────
+// ── lists ───────────────────────────────────────────────────────────────────
 
-# "a, b and c" -- what you want in a sentence, where join() gives "a, b, c".
+// "a, b and c" -- what you want in a sentence, where join() gives "a, b, c".
 export task listSentence(items, conjunction = "and") {
     total = len(items)
     when total == 0 { give "" }
@@ -575,10 +575,10 @@ export task listSentence(items, conjunction = "and") {
     give join(head, ", ") + " " + conjunction + " " + str(items[total - 1])
 }
 
-# ── excerpts ────────────────────────────────────────────────────────────────
+// ── excerpts ────────────────────────────────────────────────────────────────
 
-# The text around a match, for a search result. Ellipses only where something
-# was actually cut off.
+// The text around a match, for a search result. Ellipses only where something
+// was actually cut off.
 export task excerpt(text, phrase, radius = 40) {
     body = str(text)
     at = indexOf(lower(body), lower(str(phrase)))

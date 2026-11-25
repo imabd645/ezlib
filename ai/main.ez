@@ -1,430 +1,329 @@
-# ============================================================
-# ez-ai  —  AI Standard Library for EZ
-# Version 1.0.1
-#
-# Uses synchronous http_post instead of fetch+await so it works
-# correctly when called from inside a server() request thread.
-# ============================================================
+// ============================================================================
+// ai — AI provider clients for EZ
+// Version 1.0.0
+//
+// Built on httpx (see github.com/imabd645/EZ — "httpx" package) instead of
+// the raw http_post/http_get builtins, which only ever hand back a body —
+// every failure mode looks the same. httpx gives real status codes and a
+// Response object, so this can tell a rate limit apart from a network
+// failure apart from a real API error.
+//
+// One class per provider, all sharing the same AiProvider base:
+//
+//   use "ai"
+//
+//   bot = OpenAI(apiKey)
+//   out bot.ask("Say hi in five words")
+//
+//   claude = Anthropic(apiKey, "claude-3-5-sonnet-20241022").withSystem("Be terse.")
+//   out claude.ask("Explain TCP handshakes")
+//
+//   chat = Chat(DeepSeek(apiKey))
+//   out chat.send("My name is Abdullah")
+//   out chat.send("What's my name?")
+//
+// A provider failure throws a typed exception from errors.ez rather than
+// printing a line and returning nil:
+//
+//   try { bot.ask(prompt) }
+//   catch (AuthenticationError e) { out "bad key: " + e.message }
+//   catch (RateLimitError e)      { out "slow down: " + e.message }
+//   catch (AiError e)             { out "some other " + e.provider + " failure: " + e.message }
+// ============================================================================
 
-# ----------------------------------------------------------
-# Internal Helpers
-# ----------------------------------------------------------
+use "httpx"
+use "./errors.ez"
 
-task _ai_post(url, headers, body)
-{
-    give http_post(url, to_json(body), headers)
+export DEFAULT_TIMEOUT_MS = 60000
+
+// ----------------------------------------------------------------------------
+// preview() — httpx keeps its own copy of this private, and so does
+// errors.ez for building exception messages; this is main.ez's own copy for
+// the "returned unparsable JSON" case, which needs the raw body rather than
+// anything errors.ez's response-classification already extracted.
+// ----------------------------------------------------------------------------
+
+task _preview(body) {
+    text = trim(str(body))
+    when text == "" { give "(empty body)" }
+    when len(text) <= 200 { give text }
+    give substr(text, 0, 200) + "…"
 }
 
-task _ai_safe_parse(raw, label)
-{
-    try{
-        give parse_json(raw)
-    }catch e{
-        out "[ez-ai] Failed to parse " + label + " response: " + str(e)
-        out "[ez-ai] Raw response was: " + str(raw)
-        give nil
+// ============================================================================
+// AiProvider — base class
+//
+// Holds everything that isn't provider-specific: the API key, the model
+// name, an optional system prompt, and an httpx client already carrying
+// a timeout and a Content-Type. Subclasses add their auth header, override
+// chat(messages), and provide name() for error messages.
+// ============================================================================
+
+export model AiProvider {
+
+    init(apiKey, mdl) {
+        self.apiKey = apiKey
+        self.mdl = mdl
+        self.systemPrompt = nil
+        self.http = Http()
+            .withTimeout(DEFAULT_TIMEOUT_MS)
+            .withHeader("Content-Type", "application/json")
     }
+
+    // ── configuration, chainable like httpx's own Http() ────────────────────
+
+    task withSystem(prompt) {
+        self.systemPrompt = prompt
+        give self
+    }
+
+    task withModel(mdl) {
+        self.mdl = mdl
+        give self
+    }
+
+    task withTimeout(ms) {
+        self.http.withTimeout(ms)
+        give self
+    }
+
+    // POSTs JSON and wraps a transport-level failure (no response at all --
+    // DNS, TLS, a timed-out connection) in a TransportError, so every
+    // failure mode from every provider comes out of this library the same
+    // way: a thrown AiError subclass, never a raw httpx Exception.
+    //
+    // Not `hidden` — a hidden task on a parent model is invisible to a
+    // child model entirely, and every provider subclass below calls this.
+    task request(url, body) {
+        try {
+            give self.http.post(url, { "json": body })
+        }
+        catch (e) {
+            throw TransportError(e.message, self.name())
+        }
+    }
+
+    // ── conversation ─────────────────────────────────────────────────────
+
+    // messages: array of {"role": "user" | "assistant", "content": text}.
+    // Every subclass must override this — the base throws so a missing
+    // override fails loudly instead of silently returning nil.
+    task chat(messages) {
+        throw Exception(self.name() + " provider does not implement chat()")
+    }
+
+    // Single-turn convenience built on chat().
+    task ask(prompt) {
+        give self.chat([{"role": "user", "content": prompt}])
+    }
+
+    task name() { give "AI" }
 }
 
-task _starts_with(s, prefix)
-{
-    when len(s) < len(prefix) { give false }
-    give substr(s, 0, len(prefix)) == prefix
-}
+// ============================================================================
+// OpenAICompatible — shared base for providers that speak the OpenAI
+// chat-completions shape verbatim (OpenAI itself, and DeepSeek, which mirrors
+// it on purpose). Only the endpoint and the default model differ, so those
+// are the only two things the subclasses provide.
+// ============================================================================
 
-task _has_error(data)
-{
-    when type(data) != "dictionary" { give false }
-    ks = keys(data)
-    get k in ks
-    {
-        when k == "error" { give true }
-    }
-    give false
-}
+model OpenAICompatible extends AiProvider {
 
-# ----------------------------------------------------------
-# OpenAI  (gpt-4o-mini, gpt-4o, etc.)
-# ----------------------------------------------------------
-
-export task openai(prompt, apiKey)
-{
-    give openai_full(prompt, apiKey, "gpt-4o-mini", nil)
-}
-
-export task openai_model(prompt, apiKey, mdl)
-{
-    give openai_full(prompt, apiKey, mdl, nil)
-}
-
-export task openai_full(prompt, apiKey, mdl, systemPrompt)
-{
-    url = "https://api.openai.com/v1/chat/completions"
-
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + apiKey
+    init(apiKey, mdl, endpoint) {
+        super(apiKey, mdl)
+        self.endpoint = endpoint
+        self.http.withBearer(apiKey)
     }
 
-    messages = []
-    when systemPrompt != nil
-    {
-        push(messages, {"role": "system", "content": systemPrompt})
-    }
-    push(messages, {"role": "user", "content": prompt})
-
-    body = {
-        "model": mdl,
-        "messages": messages
+    task chat(messages) {
+        body = { "model": self.mdl, "messages": self.withSystemMessage(messages) }
+        response = self.request(self.endpoint, body)
+        give self.extract(response)
     }
 
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "OpenAI")
-    when data == nil { give nil }
-
-    when _has_error(data)
-    {
-        out "[ez-ai] OpenAI error: " + str(data["error"]["message"])
-        give nil
+    hidden task withSystemMessage(messages) {
+        when self.systemPrompt == nil { give messages }
+        full = [{"role": "system", "content": self.systemPrompt}]
+        get m in messages { push(full, m) }
+        give full
     }
 
-    try { give data["choices"][0]["message"]["content"] 
-    }catch e{
-        out "[ez-ai] Unexpected OpenAI response: " + str(e)
-        give nil
-    }
-}
-
-task _openai_chat(messages, apiKey, mdl)
-{
-    url = "https://api.openai.com/v1/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + apiKey
-    }
-    body = { "model": mdl, "messages": messages }
-
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "OpenAI")
-    when data == nil { give nil }
-    when _has_error(data) { out "[ez-ai] OpenAI error: " + str(data["error"]["message"])   give nil }
-    try { give data["choices"][0]["message"]["content"] }catch e {
-         out "[ez-ai] Unexpected OpenAI response: " + str(e)   give nil }
-}
-
-# ----------------------------------------------------------
-# DeepSeek  (deepseek-chat, deepseek-reasoner, etc.)
-# ----------------------------------------------------------
-
-export task deepseek(prompt, apiKey)
-{
-    give deepseek_full(prompt, apiKey, "deepseek-chat", nil)
-}
-
-export task deepseek_model(prompt, apiKey, mdl)
-{
-    give deepseek_full(prompt, apiKey, mdl, nil)
-}
-
-export task deepseek_full(prompt, apiKey, mdl, systemPrompt)
-{
-    url = "https://api.deepseek.com/v1/chat/completions"
-
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + apiKey
-    }
-
-    messages = []
-    when systemPrompt != nil
-    {
-        push(messages, {"role": "system", "content": systemPrompt})
-    }
-    push(messages, {"role": "user", "content": prompt})
-
-    body = {
-        "model": mdl,
-        "messages": messages
-    }
-
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "DeepSeek")
-    when data == nil { give nil }
-
-    when _has_error(data)
-    {
-        out "[ez-ai] DeepSeek error: " + str(data["error"]["message"])
-        give nil
-    }
-
-    try { give data["choices"][0]["message"]["content"] }catch e{
-        out "[ez-ai] Unexpected DeepSeek response: " + str(e)
-        give nil
-    }
-}
-
-task _deepseek_chat(messages, apiKey, mdl)
-{
-    url = "https://api.deepseek.com/v1/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + apiKey
-    }
-    body = { "model": mdl, "messages": messages }
-
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "DeepSeek")
-    when data == nil { give nil }
-    when _has_error(data) { out "[ez-ai] DeepSeek error: " + str(data["error"]["message"])   give nil }
-    try { give data["choices"][0]["message"]["content"] }catch e {
-         out "[ez-ai] Unexpected DeepSeek response: " + str(e)   give nil }
-}
-
-# ----------------------------------------------------------
-# Anthropic  (claude-3-5-sonnet, haiku, opus, etc.)
-# ----------------------------------------------------------
-
-export task anthropic(prompt, apiKey)
-{
-    give anthropic_full(prompt, apiKey, "claude-3-5-sonnet-20241022", nil)
-}
-
-export task anthropic_model(prompt, apiKey, mdl)
-{
-    give anthropic_full(prompt, apiKey, mdl, nil)
-}
-
-export task anthropic_full(prompt, apiKey, mdl, systemPrompt)
-{
-    url = "https://api.anthropic.com/v1/messages"
-
-    headers = {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01"
-    }
-
-    body = {
-        "model": mdl,
-        "max_tokens": 4096,
-        "messages": [{"role": "user", "content": prompt}]
-    }
-
-    when systemPrompt != nil
-    {
-        body["system"] = systemPrompt
-    }
-
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "Anthropic")
-    when data == nil { give nil }
-
-    when _has_error(data)
-    {
-        out "[ez-ai] Anthropic error: " + str(data["error"]["message"])
-        give nil
-    }
-
-    try { give data["content"][0]["text"] }catch e{
-        out "[ez-ai] Unexpected Anthropic response: " + str(e)
-        give nil
+    hidden task extract(response) {
+        when response.ok == false {
+            raiseFromResponse(response, self.name())
+        }
+        data = response.jsonOr(nil)
+        when data == nil {
+            throw ResponseParseError(self.name() + " returned unparsable JSON: " + _preview(response.body), self.name())
+        }
+        when has_key(data, "error") {
+            raiseFromResponse(response, self.name())
+        }
+        try { give data["choices"][0]["message"]["content"] }
+        catch (e) {
+            throw ResponseParseError(self.name() + " returned an unexpected response shape: " + e.message, self.name())
+        }
     }
 }
 
-task _anthropic_chat(messages, apiKey, mdl, systemPrompt)
-{
-    url = "https://api.anthropic.com/v1/messages"
-    headers = {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01"
+// ----------------------------------------------------------------------------
+// OpenAI  (gpt-4o-mini, gpt-4o, etc.)
+// ----------------------------------------------------------------------------
+
+export model OpenAI extends OpenAICompatible {
+    init(apiKey, mdl = "gpt-4o-mini") {
+        super(apiKey, mdl, "https://api.openai.com/v1/chat/completions")
     }
-    body = { "model": mdl, "max_tokens": 4096, "messages": messages }
-    when systemPrompt != nil { body["system"] = systemPrompt }
-
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "Anthropic")
-    when data == nil { give nil }
-    when _has_error(data) { out "[ez-ai] Anthropic error: " + str(data["error"]["message"])   give nil }
-    try { give data["content"][0]["text"] }catch e { out "[ez-ai] Unexpected Anthropic response: " + str(e)   give nil }
+    task name() { give "OpenAI" }
 }
 
-# ----------------------------------------------------------
-# Gemini  (gemini-1.5-flash, gemini-1.5-pro, etc.)
-# ----------------------------------------------------------
+// ----------------------------------------------------------------------------
+// DeepSeek  (deepseek-chat, deepseek-reasoner, etc.)
+// ----------------------------------------------------------------------------
 
-export task gemini(prompt, apiKey)
-{
-    give gemini_full(prompt, apiKey, "gemini-1.5-flash", nil)
-}
-
-export task gemini_model(prompt, apiKey, mdl)
-{
-    give gemini_full(prompt, apiKey, mdl, nil)
-}
-
-export task gemini_full(prompt, apiKey, mdl, systemPrompt)
-{
-    url = "https://generativelanguage.googleapis.com/v1beta/models/" + mdl + ":generateContent?key=" + apiKey
-
-    headers = { "Content-Type": "application/json" }
-
-    contents = []
-    when systemPrompt != nil
-    {
-        push(contents, {"role": "user",  "parts": [{"text": systemPrompt}]})
-        push(contents, {"role": "model", "parts": [{"text": "Understood."}]})
+export model DeepSeek extends OpenAICompatible {
+    init(apiKey, mdl = "deepseek-chat") {
+        super(apiKey, mdl, "https://api.deepseek.com/v1/chat/completions")
     }
-    push(contents, {"role": "user", "parts": [{"text": prompt}]})
+    task name() { give "DeepSeek" }
+}
 
-    body = { "contents": contents }
+// ----------------------------------------------------------------------------
+// Anthropic  (claude-3-5-sonnet, haiku, opus, etc.)
+//
+// Doesn't fit OpenAICompatible: auth is a header, not a bearer token, the
+// system prompt is a top-level field rather than a message, and the reply
+// shape is content[0].text instead of choices[0].message.content.
+// ----------------------------------------------------------------------------
 
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "Gemini")
-    when data == nil { give nil }
+export model Anthropic extends AiProvider {
 
-    when _has_error(data)
-    {
-        out "[ez-ai] Gemini error: " + str(data["error"]["message"])
-        give nil
+    init(apiKey, mdl = "claude-3-5-sonnet-20241022") {
+        super(apiKey, mdl)
+        self.http.withHeader("x-api-key", apiKey).withHeader("anthropic-version", "2023-06-01")
+        self.maxTokens = 4096
     }
 
-    try { give data["candidates"][0]["content"]["parts"][0]["text"] }catch e{
-        out "[ez-ai] Unexpected Gemini response: " + str(e)
-        give nil
+    task name() { give "Anthropic" }
+
+    task withMaxTokens(n) {
+        self.maxTokens = n
+        give self
     }
-}
 
-task _gemini_chat(contents, apiKey, mdl)
-{
-    url = "https://generativelanguage.googleapis.com/v1beta/models/" + mdl + ":generateContent?key=" + apiKey
-    headers = { "Content-Type": "application/json" }
-    body = { "contents": contents }
+    task chat(messages) {
+        body = { "model": self.mdl, "max_tokens": self.maxTokens, "messages": messages }
+        when self.systemPrompt != nil { body["system"] = self.systemPrompt }
+        response = self.request("https://api.anthropic.com/v1/messages", body)
+        give self.extract(response)
+    }
 
-    raw = _ai_post(url, headers, body)
-    data = _ai_safe_parse(raw, "Gemini")
-    when data == nil { give nil }
-    when _has_error(data) { out "[ez-ai] Gemini error: " + str(data["error"]["message"])   give nil }
-    try { give data["candidates"][0]["content"]["parts"][0]["text"] }catch e { out "[ez-ai] Unexpected Gemini response: " + str(e)   give nil }
-}
-
-# ----------------------------------------------------------
-# ask()  —  Universal one-liner (auto-detects provider by key)
-# ----------------------------------------------------------
-
-export task ask(prompt, apiKey)
-{
-    # DeepSeek and OpenAI both use "sk-" prefix.
-    # DeepSeek keys contain "sk-" but NOT "sk-proj-" (OpenAI new format).
-    # For ambiguous keys, defaults to DeepSeek.
-    when _starts_with(apiKey, "AIza") { give gemini(prompt, apiKey) }
-    when _starts_with(apiKey, "sk-ant-") { give anthropic(prompt, apiKey) }
-    when _starts_with(apiKey, "sk-") { give deepseek(prompt, apiKey) }
-    give anthropic(prompt, apiKey)
-}
-
-export task ask_with_system(prompt, apiKey, systemPrompt)
-{
-    when _starts_with(apiKey, "AIza")    { give gemini_full(prompt, apiKey, "gemini-1.5-flash", systemPrompt) }
-    when _starts_with(apiKey, "sk-ant-") { give anthropic_full(prompt, apiKey, "claude-3-5-sonnet-20241022", systemPrompt) }
-    when _starts_with(apiKey, "sk-")     { give deepseek_full(prompt, apiKey, "deepseek-chat", systemPrompt) }
-    give anthropic_full(prompt, apiKey, "claude-3-5-sonnet-20241022", systemPrompt)
-}
-
-# ----------------------------------------------------------
-# Chat Sessions  —  Multi-turn conversations
-# ----------------------------------------------------------
-
-export task new_chat(provider, apiKey)
-{
-    give {
-        "provider":         provider,
-        "apiKey":           apiKey,
-        "mdl":              _default_model(provider),
-        "system":           nil,
-        "messages":         [],
-        "gemini_contents":  []
+    hidden task extract(response) {
+        when response.ok == false {
+            raiseFromResponse(response, self.name())
+        }
+        data = response.jsonOr(nil)
+        when data == nil {
+            throw ResponseParseError("Anthropic returned unparsable JSON: " + _preview(response.body), self.name())
+        }
+        when has_key(data, "error") {
+            raiseFromResponse(response, self.name())
+        }
+        try { give data["content"][0]["text"] }
+        catch (e) {
+            throw ResponseParseError("Anthropic returned an unexpected response shape: " + e.message, self.name())
+        }
     }
 }
 
-export task new_chat_with_system(provider, apiKey, systemPrompt)
-{
-    chat = new_chat(provider, apiKey)
-    chat["system"] = systemPrompt
+// ----------------------------------------------------------------------------
+// Gemini  (gemini-2.5-flash, gemini-1.5-pro, etc.)
+//
+// Also doesn't fit OpenAICompatible: the key rides in the URL query string,
+// the model name rides in the URL path, turns are "contents" with
+// user/model roles instead of messages with user/assistant, and there's no
+// native system-prompt field, so it's faked with a leading exchange instead.
+// ----------------------------------------------------------------------------
 
-    when provider == "gemini"
-    {
-        push(chat["gemini_contents"], {"role": "user",  "parts": [{"text": systemPrompt}]})
-        push(chat["gemini_contents"], {"role": "model", "parts": [{"text": "Understood."}]})
+export model Gemini extends AiProvider {
+
+    init(apiKey, mdl = "gemini-2.5-flash") {
+        super(apiKey, mdl)
     }
 
-    when provider == "openai"
-    {
-        push(chat["messages"], {"role": "system", "content": systemPrompt})
+    task name() { give "Gemini" }
+
+    task chat(messages) {
+        contents = []
+        when self.systemPrompt != nil {
+            push(contents, {"role": "user", "parts": [{"text": self.systemPrompt}]})
+            push(contents, {"role": "model", "parts": [{"text": "Understood."}]})
+        }
+        get m in messages { push(contents, self.toGeminiTurn(m)) }
+
+        body = { "contents": contents }
+        url = "https://generativelanguage.googleapis.com/v1beta/models/" + self.mdl +
+              ":generateContent?key=" + self.apiKey
+        response = self.request(url, body)
+        give self.extract(response)
     }
 
-    give chat
+    hidden task toGeminiTurn(message) {
+        role = "user"
+        when message["role"] == "assistant" { role = "model" }
+        give {"role": role, "parts": [{"text": message["content"]}]}
+    }
+
+    hidden task extract(response) {
+        when response.ok == false {
+            raiseFromResponse(response, self.name())
+        }
+        data = response.jsonOr(nil)
+        when data == nil {
+            throw ResponseParseError("Gemini returned unparsable JSON: " + _preview(response.body), self.name())
+        }
+        when has_key(data, "error") {
+            raiseFromResponse(response, self.name())
+        }
+        try { give data["candidates"][0]["content"]["parts"][0]["text"] }
+        catch (e) {
+            throw ResponseParseError("Gemini returned an unexpected response shape: " + e.message, self.name())
+        }
+    }
 }
 
-export task chat_send(chat, userMessage)
-{
-    provider = chat["provider"]
-    apiKey   = chat["apiKey"]
-    mdl      = chat["mdl"]
+// ============================================================================
+// Chat — multi-turn conversation wrapped around any AiProvider
+//
+// Works with any of the four (or a custom AiProvider subclass) unchanged:
+// each provider's chat() already knows how to translate the shared
+// {role, content} history into its own wire format.
+// ============================================================================
 
-    when provider == "deepseek"
-    {
-        push(chat["messages"], {"role": "user", "content": userMessage})
-        response = _deepseek_chat(chat["messages"], apiKey, mdl)
-        when response != nil { push(chat["messages"], {"role": "assistant", "content": response}) }
-        give response
+export model Chat {
+
+    init(provider) {
+        self.provider = provider
+        self.history = []
     }
 
-    when provider == "openai"
-    {
-        push(chat["messages"], {"role": "user", "content": userMessage})
-        response = _openai_chat(chat["messages"], apiKey, mdl)
-        when response != nil { push(chat["messages"], {"role": "assistant", "content": response}) }
-        give response
+    // If the provider throws, the user's message stays in history (it was
+    // sent) but no assistant turn is added, and the exception propagates to
+    // the caller — same as calling the provider directly.
+    task send(message) {
+        push(self.history, {"role": "user", "content": message})
+        reply = self.provider.chat(self.history)
+        push(self.history, {"role": "assistant", "content": reply})
+        give reply
     }
 
-    when provider == "anthropic"
-    {
-        push(chat["messages"], {"role": "user", "content": userMessage})
-        response = _anthropic_chat(chat["messages"], apiKey, mdl, chat["system"])
-        when response != nil { push(chat["messages"], {"role": "assistant", "content": response}) }
-        give response
+    task withSystem(prompt) {
+        self.provider.withSystem(prompt)
+        give self
     }
 
-    when provider == "gemini"
-    {
-        push(chat["gemini_contents"], {"role": "user", "parts": [{"text": userMessage}]})
-        response = _gemini_chat(chat["gemini_contents"], apiKey, mdl)
-        when response != nil { push(chat["gemini_contents"], {"role": "model", "parts": [{"text": response}]}) }
-        give response
+    task reset() {
+        self.history = []
+        give self
     }
-
-    out "[ez-ai] Unknown provider: " + provider
-    give nil
 }
-
-export task chat_set_model(chat, mdl)
-{
-    chat["mdl"] = mdl
-    give chat
-}
-
-# ----------------------------------------------------------
-# Utility
-# ----------------------------------------------------------
-
-task _default_model(provider)
-{
-    when provider == "deepseek"  { give "deepseek-chat" }
-    when provider == "openai"    { give "gpt-4o-mini" }
-    when provider == "anthropic" { give "claude-3-5-sonnet-20241022" }
-    when provider == "gemini"    { give "gemini-2.5-flash" }
-    give "deepseek-chat"
-}
-
-

@@ -1,0 +1,38 @@
+// ============================================================================
+// uuid / src/v4.ez — RFC 4122 UUID Version 4 (Random) Generator
+// ============================================================================
+
+use "rng.ez"
+use "util.ez"
+
+task _v4Bytes() {
+    b = _rngBytes(16)
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    give b
+}
+
+task _v4Generate() {
+    give _utilFormatBytes(_v4Bytes())
+}
+
+task _v4Validate(strVal) {
+    when not _utilIsValid(strVal) { give false }
+    v = _utilGetVersion(strVal)
+    var = _utilGetVariant(strVal)
+    give v == 4 and var == "RFC4122"
+}
+
+export model UuidV4 {
+    static task bytes() {
+        give _v4Bytes()
+    }
+
+    static task generate() {
+        give _v4Generate()
+    }
+
+    static task validate(strVal) {
+        give _v4Validate(strVal)
+    }
+}

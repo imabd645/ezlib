@@ -1,477 +1,175 @@
-# fs — File System Library for EZ
+# fs
 
-> **Version:** 1.0  
-> **Import:** `use "fs"`  
-> **File:** `C:\ezlib\fs\main.ez`  
-> **Requires:** `Kernel32.dll` (Windows, always available)
-
----
-
-## Overview
-
-`fs` is a native file system library for EZ built entirely on top of the Windows `Kernel32.dll` API through FFI. It exposes a clean `fs` dictionary object with operations for:
-
-- Checking file/directory existence and type
-- Creating and removing directories and files
-- Copying and moving files
-- Listing directory contents
-- Getting file size and last modification time
-- Reading, writing, and appending file content
-
----
-
-## Quick Start
+Native file system access for EZ, via Kernel32 FFI — no C++
+`std::filesystem` dependency.
 
 ```ez
 use "fs"
 
-# Check and create directory
-when not fs.exists("output") {
-    fs.mkdir("output")
-}
+mkdir("C:\\temp\\new_folder")
+exists("C:\\temp\\new_folder")      # -> true
+isDir("C:\\temp\\new_folder")       # -> true
 
-# Write a file
-fs.writeFile("output/hello.txt", "Hello from EZ!")
-
-# Read it back
-content = fs.readFile("output/hello.txt")
-out content   # → "Hello from EZ!"
-
-# List directory
-files = fs.listDir("output")
-out files  # → ["hello.txt"]
+writeFile("C:\\temp\\new_folder\\hello.txt", "hi")   # builtin, not from fs
+readFile("C:\\temp\\new_folder\\hello.txt")           # builtin, not from fs
 ```
 
----
+Windows only — goes through `Kernel32.dll`. Throws at load time if the DLL,
+or any of the functions this library needs from it, can't be found.
 
-## The `fs` Object
+## `readFile` / `writeFile` / `appendFile`
 
-After `use "fs"`, a global dictionary named `fs` is available with all file operations as callable values.
-
----
-
-## API Reference
-
-### `fs.exists(path)` → `boolean`
-
-Returns `true` if the file or directory at `path` exists.
-
-Uses `GetFileAttributesA` — returns `false` if the attribute code is `-1` (INVALID_FILE_ATTRIBUTES).
+These are **not** part of this library — they're EZ builtins, already
+global, and `fs` never re-exports them. Use them directly:
 
 ```ez
-use "fs"
-
-out fs.exists("C:\\Windows")            # → true
-out fs.exists("C:\\nonexistent")        # → false
-out fs.exists("myfile.txt")             # → true / false
+content = readFile(path)
+writeFile(path, content)
+appendFile(path, content)
 ```
 
----
-
-### `fs.isDir(path)` → `boolean`
-
-Returns `true` if the path exists AND is a directory (not a regular file).
-
-Uses `FILE_ATTRIBUTE_DIRECTORY` (bit 4 = 0x10) of the attributes bitmask.
+## Checking a path
 
 ```ez
-use "fs"
-
-out fs.isDir("C:\\Windows")        # → true
-out fs.isDir("C:\\Windows\\notepad.exe")  # → false
-out fs.isDir("nonexistent")        # → false
+exists("C:\\temp\\file.txt")     # -> true / false
+isDir("C:\\temp")                # -> true / false, false if it doesn't exist
+isFile("C:\\temp\\file.txt")     # -> true / false, false if it doesn't exist
 ```
 
----
-
-### `fs.mkdir(path)` → `boolean`
-
-Creates a new directory at the given path.
-
-Uses `CreateDirectoryA`. Returns `true` if successful, `false` if it already exists or creation fails.
-
-> ⚠️ Creates only **one level** of directory. To create nested directories, create each level manually.
+## Listing a directory
 
 ```ez
-use "fs"
-
-out fs.mkdir("output")         # → true (created)
-out fs.mkdir("output")         # → false (already exists)
-
-# Create nested manually
-fs.mkdir("output")
-fs.mkdir("output\\logs")
-fs.mkdir("output\\logs\\2025")
+listDir("C:\\temp")              # every entry, "." and ".." excluded
+listDir("C:\\temp", "*.txt")     # only entries matching a glob pattern
 ```
 
----
+Returns an array of names (not full paths) directly inside `path`. Not
+recursive — combine with `join(...)` to build full paths for anything you
+want to descend into, or use `copyAll`/`removeAll` below if a whole-tree
+operation is what you actually want.
 
-### `fs.remove(path)` → `boolean`
-
-Removes a file or an **empty** directory.
-
-- If the path is a directory → calls `RemoveDirectoryA`
-- If the path is a file → calls `DeleteFileA`
-
-Returns `false` if the path doesn't exist or removal fails (e.g., directory not empty).
+## Creating directories
 
 ```ez
-use "fs"
-
-fs.writeFile("temp.txt", "data")
-out fs.remove("temp.txt")     # → true
-
-fs.mkdir("emptydir")
-out fs.remove("emptydir")     # → true (empty dir)
-
-# Cannot remove non-empty directories
-fs.mkdir("dir")
-fs.writeFile("dir\\file.txt", "data")
-out fs.remove("dir")          # → false (not empty)
+mkdir("C:\\temp\\new_folder")           # fails if the parent doesn't exist
+mkdirAll("C:\\temp\\a\\b\\c")           # creates every missing parent too
 ```
 
----
+Both return `true` on success. `mkdirAll` also returns `true` if the path
+already exists and is a directory.
 
-### `fs.copy(src, dest)` → `boolean`
-
-Copies a file from `src` to `dest`. Overwrites `dest` if it already exists.
-
-Uses `CopyFileA` with `failIfExists = 0`.
+## Copying
 
 ```ez
-use "fs"
-
-fs.writeFile("original.txt", "Hello!")
-out fs.copy("original.txt", "backup.txt")  # → true
-
-out fs.readFile("backup.txt")  # → "Hello!"
+copy("a.txt", "b.txt")                  # single file, overwrites b.txt if present
+copyAll("srcDir", "destDir")            # recursive; copy() if src is a file
 ```
 
----
+`copyAll` creates `destDir` (and any missing parents) if it doesn't exist,
+then recursively copies every file and subdirectory. Returns `true` only
+if everything copied successfully.
 
-### `fs.move(src, dest)` → `boolean`
-
-Moves (renames) a file from `src` to `dest`.
-
-Uses `MoveFileA`. Returns `true` on success, `false` on failure.
-
-> ⚠️ `MoveFileA` cannot move files across different volumes/drives.
+## Moving / renaming
 
 ```ez
-use "fs"
-
-fs.writeFile("draft.txt", "Work in progress")
-out fs.move("draft.txt", "final.txt")  # → true
-
-out fs.exists("draft.txt")  # → false (moved)
-out fs.exists("final.txt")  # → true
+move("a.txt", "b.txt")                  # overwrites b.txt if present (default)
+move("a.txt", "b.txt", false)           # fails instead, if b.txt exists
 ```
 
----
+`overwrite` defaults to `true`, matching `copy()`'s behavior — the
+underlying Win32 calls don't agree by default (plain move fails on an
+existing destination, plain copy doesn't), so this library picks one
+consistent default across both rather than leaving that asymmetry for you
+to trip over.
 
-### `fs.listDir(path)` → `array`
-
-Lists all files and subdirectories in a directory. Returns their names (not full paths). Excludes `.` and `..`.
-
-Uses `FindFirstFileA` / `FindNextFileA` with pattern `path\*`.
-
-Returns an empty array `[]` if the directory doesn't exist or is inaccessible.
+## Deleting
 
 ```ez
-use "fs"
-
-fs.mkdir("testdir")
-fs.writeFile("testdir\\a.txt", "A")
-fs.writeFile("testdir\\b.txt", "B")
-fs.mkdir("testdir\\subdir")
-
-entries = fs.listDir("testdir")
-out entries   # → ["a.txt", "b.txt", "subdir"]
+remove("C:\\temp\\file.txt")            # file, or an *empty* directory
+removeAll("C:\\temp\\someDir")          # recursive; same as remove() for a file
 ```
 
----
+`remove()` on a missing path returns `false` (there was nothing to
+remove). `removeAll()` on a missing path returns `true` (nothing left to
+remove counts as done) — this matches the rest of the library's
+"not-found isn't a failure to get rid of it" convention for the recursive
+variant specifically.
 
-### `fs.size(path)` → `number`
-
-Returns the size of a file in bytes. Returns `-1` if the file doesn't exist.
-
-Reads `WIN32_FIND_DATAA.nFileSizeHigh` and `nFileSizeLow` and combines them into a 64-bit value.
+`remove` is also EZ's builtin for dropping an array element — `use "fs"`
+doesn't break that; `remove(path)` and `remove(array, index)` are both
+handled by the same exported function based on what you pass it:
 
 ```ez
-use "fs"
-
-fs.writeFile("data.txt", "Hello World!")   # 12 bytes
-out fs.size("data.txt")    # → 12
-
-out fs.size("nonexistent.txt")  # → -1
+remove(myArray, 2)     # drops index 2 from myArray, same as the builtin
 ```
 
----
-
-### `fs.modifiedTime(path)` → `number`
-
-Returns the last-modified time of a file as a Unix millisecond timestamp. Returns `-1` if the file doesn't exist.
-
-Reads `WIN32_FIND_DATAA.ftLastWriteTime` (Windows FILETIME), converts from 100-nanosecond intervals since 1601-01-01 to Unix epoch milliseconds.
+## File info
 
 ```ez
-use "datetime"
-use "fs"
-
-fs.writeFile("test.txt", "data")
-modTime = fs.modifiedTime("test.txt")
-out format(modTime)  # → "2025-06-11 14:30:00" (UTC)
+size("C:\\temp\\file.txt")              # bytes, or -1 if it doesn't exist
+modifiedTime("C:\\temp\\file.txt")      # ms since Unix epoch, or -1
 ```
 
----
+`modifiedTime()` comes with one honest caveat — see
+[Before trusting modifiedTime()](#before-trusting-modifiedtime) below.
 
-### `fs.readFile(path)` → `string`
+## Path helpers
 
-Reads the entire content of a text file and returns it as a string.
-
-Wraps the EZ built-in `readFile()`.
+Pure string manipulation — none of these touch the filesystem or require
+the path to exist.
 
 ```ez
-use "fs"
+join("C:\\temp", "file.txt")            # -> "C:\temp\file.txt"
+joinAll(["C:\\temp", "a", "b.txt"])     # -> "C:\temp\a\b.txt"
 
-fs.writeFile("config.txt", "key=value\nfoo=bar")
-content = fs.readFile("config.txt")
-out content
-# → "key=value\nfoo=bar"
+dirname("C:\\temp\\file.txt")           # -> "C:\temp"
+basename("C:\\temp\\file.txt")          # -> "file.txt"
+extname("C:\\temp\\file.txt")           # -> ".txt"
+
+absolutePath("..\\file.txt")            # resolves "." / ".." the way Windows would
 ```
 
----
+`dirname`/`basename` accept either `\` or `/` as a separator. `absolutePath`
+doesn't require the path to exist — it just resolves what Windows would
+consider the full path — and returns `nil` if Windows can't parse it at
+all.
 
-### `fs.writeFile(path, content)` → `boolean`
-
-Writes a string to a file, **overwriting** any existing content.
-
-Wraps the EZ built-in `writeFile()`.
+## Before trusting `modifiedTime()`
 
 ```ez
-use "fs"
-
-fs.writeFile("log.txt", "First line")
-fs.writeFile("log.txt", "Overwritten!")  # Replaces previous content
-
-out fs.readFile("log.txt")  # → "Overwritten!"
+_hasFloat64PrecisionLimit()     # -> true or false
 ```
 
----
+`modifiedTime()`'s underlying arithmetic (100-nanosecond ticks since 1601)
+produces numbers large enough that, for any modern date, they may already
+exceed what a IEEE-754 double can represent exactly. Whether that's
+actually happening depends on how EZ's number type is implemented, which
+this library has no way to know for certain. Run
+`_hasFloat64PrecisionLimit()` once on your machine:
 
-### `fs.appendFile(path, content)` → `boolean`
+- **`false`** — EZ has wider integer support, `modifiedTime()` is fine.
+- **`true`** — integers above 2^53 are being silently rounded, and
+  `modifiedTime()` results may be off by anywhere from milliseconds to
+  whole seconds, on every call, not just as an edge case.
 
-Appends a string to the end of a file. Creates the file if it doesn't exist.
+This library deliberately doesn't try to work around that arithmetic
+blindly — a fix written without knowing whether the precision loss is
+real would just be a different, unverified guess. `size()` isn't affected
+by this in practice (file sizes would need to reach multiple petabytes
+before the same ceiling matters).
 
-Wraps the EZ built-in `appendFile()`.
+## Errors
 
 ```ez
-use "fs"
-
-fs.writeFile("log.txt", "")        # Create empty
-fs.appendFile("log.txt", "Line 1\n")
-fs.appendFile("log.txt", "Line 2\n")
-fs.appendFile("log.txt", "Line 3\n")
-
-out fs.readFile("log.txt")
-# → "Line 1\nLine 2\nLine 3\n"
+lastError()          # description of the last failing mkdir/copy/move/remove
+lastErrorCode()       # the raw Windows GetLastError() code for it
 ```
 
----
+Set by `mkdir`, `copy`, `move`, `remove`, `copyAll` (via the `copy`/`mkdirAll`
+calls it makes), and `absolutePath`. Not translated to human-readable text
+via `FormatMessageA` — just a plain description of which operation failed,
+plus the raw code if you want to look it up yourself.
 
-## Edge Cases & Important Notes
+## License
 
-### Windows-Only
-`fs` is built exclusively on `Kernel32.dll` and is **Windows-only**. It will not work on Linux or macOS.
-
-### Paths: Backslashes
-Windows paths use `\` separators. In EZ strings, use `\\` to escape:
-```ez
-use "fs"
-
-out fs.exists("C:\\Users\\HP\\Documents")
-fs.writeFile("C:\\Temp\\output.txt", "Hello")
-```
-Forward slashes `/` may also work in some contexts (Windows kernel accepts both), but `Kernel32.dll` functions officially require backslashes.
-
-### mkdir is Non-Recursive
-`fs.mkdir()` creates only **one directory level** at a time. Creating `"a\\b\\c"` requires three separate calls:
-```ez
-use "fs"
-
-fs.mkdir("a")
-fs.mkdir("a\\b")
-fs.mkdir("a\\b\\c")
-```
-
-### remove Only Works on Empty Directories
-`RemoveDirectoryA` only succeeds on empty directories. To recursively delete a directory tree, list and delete all contents first:
-```ez
-use "fs"
-
-task removeDir(path) {
-    entries = fs.listDir(path)
-    get e in entries {
-        fullPath = path + "\\" + e
-        when fs.isDir(fullPath) {
-            removeDir(fullPath)
-        } other {
-            fs.remove(fullPath)
-        }
-    }
-    fs.remove(path)
-}
-```
-
-### Large File Size
-`fs.size()` constructs a 64-bit size value. Very large files (>4GB) use both high and low 32-bit parts from the WIN32_FIND_DATAA structure. The bitwise arithmetic handles this correctly.
-
-### modifiedTime is UTC
-The converted timestamp from Windows FILETIME is UTC. Add timezone offset using `datetime` if needed.
-
-### File Path Lengths
-Windows traditionally limits paths to 260 characters (`MAX_PATH`). Very deep directory trees may cause issues.
-
----
-
-## Full Example: Directory Scanner
-
-```ez
-use "fs"
-
-task scanDirectory(path, depth) {
-    indent = ""
-    repeat i = 0 to depth - 1 { indent = indent + "  " }
-    
-    entries = fs.listDir(path)
-    get name in entries {
-        fullPath = path + "\\" + name
-        when fs.isDir(fullPath) {
-            out indent + "[DIR] " + name + " (" + str(len(fs.listDir(fullPath))) + " items)"
-            scanDirectory(fullPath, depth + 1)
-        } other {
-            sizeBytes = fs.size(fullPath)
-            out indent + "[FILE] " + name + " (" + str(sizeBytes) + " bytes)"
-        }
-    }
-}
-
-out "Scanning C:\\Projects:"
-scanDirectory("C:\\Projects", 0)
-```
-
----
-
-## Full Example: Log Rotation
-
-```ez
-use "fs"
-
-LOG_FILE = "app.log"
-MAX_SIZE = 1048576  # 1 MB
-
-task writeLog(message) {
-    # Rotate if too large
-    when fs.exists(LOG_FILE) and fs.size(LOG_FILE) > MAX_SIZE {
-        fs.move(LOG_FILE, "app.log.old")
-        out "Log rotated."
-    }
-    
-    fs.appendFile(LOG_FILE, message + "\n")
-}
-
-repeat i = 0 to 99 {
-    writeLog("Log entry number " + str(i) + " with some additional data padding.")
-}
-
-out "Final log size: " + str(fs.size(LOG_FILE)) + " bytes"
-```
-
----
-
-## Full Example: File Backup Tool
-
-```ez
-use "fs"
-
-task backupFiles(sourceDir, backupDir) {
-    when not fs.exists(backupDir) {
-        fs.mkdir(backupDir)
-    }
-    
-    files = fs.listDir(sourceDir)
-    copiedCount = 0
-    
-    get name in files {
-        src = sourceDir + "\\" + name
-        dest = backupDir + "\\" + name
-        
-        when not fs.isDir(src) {
-            success = fs.copy(src, dest)
-            when success {
-                copiedCount = copiedCount + 1
-                out "Backed up: " + name + " (" + str(fs.size(src)) + " bytes)"
-            } other {
-                out "Failed to backup: " + name
-            }
-        }
-    }
-    
-    out "Backup complete. " + str(copiedCount) + " files copied."
-}
-
-backupFiles("C:\\Projects\\myapp", "C:\\Backups\\myapp_backup")
-```
-
----
-
-## Full Example: Config File Manager
-
-```ez
-use "fs"
-
-CONFIG_PATH = "config.ini"
-
-task readConfig() {
-    when not fs.exists(CONFIG_PATH) {
-        give {}
-    }
-    
-    content = fs.readFile(CONFIG_PATH)
-    lines = split(content, "\n")
-    config = {}
-    
-    get line in lines {
-        line = replace(line, "\r", "")
-        when len(line) > 0 and indexOf(line, "=") != -1 {
-            parts = split(line, "=")
-            key = parts[0]
-            value = parts[1]
-            config[key] = value
-        }
-    }
-    
-    give config
-}
-
-task saveConfig(config) {
-    content = ""
-    get k in config {
-        content = content + k + "=" + str(config[k]) + "\n"
-    }
-    fs.writeFile(CONFIG_PATH, content)
-}
-
-# Load or create config
-cfg = readConfig()
-when not has_key(cfg, "theme") { cfg["theme"] = "dark" }
-when not has_key(cfg, "language") { cfg["language"] = "en" }
-saveConfig(cfg)
-
-out "Theme: " + cfg["theme"]
-out "Language: " + cfg["language"]
-```
-
----
-
-*Documentation generated from `C:\ezlib\fs\main.ez` — EZ File System Library*
+MIT

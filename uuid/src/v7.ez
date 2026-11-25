@@ -1,0 +1,120 @@
+// ============================================================================
+// uuid / src/v7.ez — RFC 9562 UUID Version 7 (Time-Ordered Monotonic) Generator
+// ============================================================================
+
+use "rng.ez"
+use "util.ez"
+
+_v7LastTs = 0
+_v7LastSeq = 0
+
+task _v7NowMs() {
+    try {
+        give DateTime().timestamp()
+    } catch e {
+        give floor(clock())
+    }
+}
+
+task _v7Bytes(customTimestamp = nil) {
+    ts = 0
+    seq = 0
+
+    when customTimestamp != nil {
+        ts = customTimestamp
+        seq = _rngRand12()
+    } other {
+        ts = _v7NowMs()
+        when ts > _v7LastTs {
+            _v7LastTs = ts
+            _v7LastSeq = _rngRand12()
+        } other {
+            _v7LastSeq = _v7LastSeq + 1
+            when _v7LastSeq > 4095 {
+                _v7LastTs = _v7LastTs + 1
+                ts = _v7LastTs
+                _v7LastSeq = 0
+            }
+            ts = _v7LastTs
+        }
+        seq = _v7LastSeq
+    }
+
+    b = [
+        (ts >> 40) & 255,
+        (ts >> 32) & 255,
+        (ts >> 24) & 255,
+        (ts >> 16) & 255,
+        (ts >> 8) & 255,
+        ts & 255,
+        0x70 | ((seq >> 8) & 15),
+        seq & 255
+    ]
+
+    rBytes = _rngBytes(8)
+    push(b, 0x80 | (rBytes[0] & 0x3F))
+    repeat i = 1 to 7 {
+        push(b, rBytes[i])
+    }
+
+    give b
+}
+
+task _v7Generate(customTimestamp = nil) {
+    give _utilFormatBytes(_v7Bytes(customTimestamp))
+}
+
+task _v7GetTimestamp(uuidVal) {
+    try {
+        b = _utilToBytes(uuidVal)
+        ver = (b[6] >> 4) & 15
+        when ver != 7 { give nil }
+        give (b[0] << 40) | (b[1] << 32) | (b[2] << 24) | (b[3] << 16) | (b[4] << 8) | b[5]
+    } catch e {
+        give nil
+    }
+}
+
+task _v7GetDate(uuidVal) {
+    ts = _v7GetTimestamp(uuidVal)
+    when ts == nil { give nil }
+    try {
+        d = DateTime()
+        give d.addMs(ts - d.timestamp())
+    } catch e {
+        give nil
+    }
+}
+
+task _v7Validate(strVal) {
+    when not _utilIsValid(strVal) { give false }
+    v = _utilGetVersion(strVal)
+    var = _utilGetVariant(strVal)
+    give v == 7 and var == "RFC4122"
+}
+
+export model UuidV7 {
+    static task nowMs() {
+        give _v7NowMs()
+    }
+
+    static task bytes(customTimestamp = nil) {
+        give _v7Bytes(customTimestamp)
+    }
+
+    static task generate(customTimestamp = nil) {
+        give _v7Generate(customTimestamp)
+    }
+
+    static task getTimestamp(uuidVal) {
+        give _v7GetTimestamp(uuidVal)
+    }
+
+    static task getDate(uuidVal) {
+        give _v7GetDate(uuidVal)
+    }
+
+    static task validate(strVal) {
+        give _v7Validate(strVal)
+    }
+}

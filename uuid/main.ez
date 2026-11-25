@@ -1,0 +1,220 @@
+// ============================================================================
+// uuid / main.ez — Production-Grade UUID (v4 / v7) Suite for EZ
+// RFC 4122 (v4 Random) & RFC 9562 (v7 Time-Ordered Monotonic)
+// ============================================================================
+
+use "src/rng.ez"
+use "src/util.ez"
+use "src/v4.ez"
+use "src/v7.ez"
+
+// ── Top-Level Functional Implementations ────────────────────────────────────
+task _uuidFromHex(hexStr) {
+    when typeOf(hexStr) != "string" {
+        throw "UUID.fromHex expects hex string"
+    }
+    cleaned = trim(hexStr)
+    when len(cleaned) != 32 or not re_test(cleaned, "^[0-9a-fA-F]{32}$") {
+        throw "Invalid 32-character hex UUID: '" + hexStr + "'"
+    }
+    h = lower(cleaned)
+    give substr(h, 0, 8) + "-" + substr(h, 8, 4) + "-" + substr(h, 12, 4) + "-" + substr(h, 16, 4) + "-" + substr(h, 20, 12)
+}
+
+// ── Unified UUID Model & Class ──────────────────────────────────────────────
+export model UUID {
+    static NIL = "00000000-0000-0000-0000-000000000000"
+    static MAX = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+    // ── Instance Construction ───────────────────────────────────────────────
+    init(value = nil) {
+        when value == nil {
+            self._str = _v4Generate()
+            self._bytes = _utilParse(self._str)
+        } other {
+            when typeOf(value) == "string" {
+                self._str = _utilClean(value)
+                when not _utilIsValid(self._str) {
+                    throw "Invalid UUID string: '" + value + "'"
+                }
+                self._bytes = _utilParse(self._str)
+            } other {
+                when typeOf(value) == "array" and len(value) == 16 {
+                    self._bytes = value
+                    self._str = _utilFormatBytes(value)
+                } other {
+                    throw "UUID constructor expects string, 16-byte array, or nil"
+                }
+            }
+        }
+    }
+
+    // ── Instance Methods ────────────────────────────────────────────────────
+    task toString() {
+        give self._str
+    }
+
+    task toBytes() {
+        give self._bytes
+    }
+
+    task toHex() {
+        give replace(self._str, "-", "")
+    }
+
+    task getVersion() {
+        give _utilGetVersion(self._bytes)
+    }
+
+    task getVariant() {
+        give _utilGetVariant(self._bytes)
+    }
+
+    task getTimestamp() {
+        give _v7GetTimestamp(self._bytes)
+    }
+
+    task getDate() {
+        give _v7GetDate(self._bytes)
+    }
+
+    task equals(thatVal) {
+        when thatVal == nil { give false }
+        when typeOf(thatVal) == "string" {
+            give _utilEqual(self._str, thatVal)
+        }
+        try {
+            give _utilEqual(self._str, thatVal.toString())
+        } catch e {
+            give false
+        }
+    }
+
+    task compareTo(thatVal) {
+        when thatVal == nil { give 1 }
+        when typeOf(thatVal) == "string" {
+            give _utilCompare(self._str, thatVal)
+        }
+        try {
+            give _utilCompare(self._str, thatVal.toString())
+        } catch e {
+            give 1
+        }
+    }
+
+    // ── Static Generators ───────────────────────────────────────────────────
+    static task v4() {
+        give _v4Generate()
+    }
+
+    static task v7(customTimestamp = nil) {
+        give _v7Generate(customTimestamp)
+    }
+
+    static task generate() {
+        give _v4Generate()
+    }
+
+    static task nilUuid() {
+        give "00000000-0000-0000-0000-000000000000"
+    }
+
+    static task maxUuid() {
+        give "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    }
+
+    // ── Static Conversion & Parsing ─────────────────────────────────────────
+    static task parse(strVal) {
+        give _utilParse(strVal)
+    }
+
+    static task stringify(bytes) {
+        give _utilFormatBytes(bytes)
+    }
+
+    static task toHex(strVal) {
+        give replace(_utilClean(strVal), "-", "")
+    }
+
+    static task fromHex(hexStr) {
+        give _uuidFromHex(hexStr)
+    }
+
+    // ── Static Inspection & Validation ──────────────────────────────────────
+    static task isValid(strVal) {
+        give _utilIsValid(strVal)
+    }
+
+    static task validate(strVal) {
+        give _utilIsValid(strVal)
+    }
+
+    static task validateV4(strVal) {
+        give _v4Validate(strVal)
+    }
+
+    static task validateV7(strVal) {
+        give _v7Validate(strVal)
+    }
+
+    static task version(uuidVal) {
+        give _utilGetVersion(uuidVal)
+    }
+
+    static task variant(uuidVal) {
+        give _utilGetVariant(uuidVal)
+    }
+
+    static task getTimestamp(uuidVal) {
+        give _v7GetTimestamp(uuidVal)
+    }
+
+    static task getDate(uuidVal) {
+        give _v7GetDate(uuidVal)
+    }
+
+    static task compare(a, b) {
+        give _utilCompare(a, b)
+    }
+
+    static task equal(a, b) {
+        give _utilEqual(a, b)
+    }
+
+    static task randomBytes(count) {
+        give _rngBytes(count)
+    }
+}
+
+// ── Top-Level Convenience Functions ─────────────────────────────────────────
+export task uuidv4() {
+    give _v4Generate()
+}
+
+export task uuidv7(customTimestamp = nil) {
+    give _v7Generate(customTimestamp)
+}
+
+export task uuid() {
+    give _v4Generate()
+}
+
+export task uuidValidate(strVal) {
+    give _utilIsValid(strVal)
+}
+
+export task uuidParse(strVal) {
+    give _utilParse(strVal)
+}
+
+export task uuidStringify(bytes) {
+    give _utilFormatBytes(bytes)
+}
+
+export task uuidTimestamp(uuidVal) {
+    give _v7GetTimestamp(uuidVal)
+}
+
+export task uuidVersion(uuidVal) {
+    give _utilGetVersion(uuidVal)
+}

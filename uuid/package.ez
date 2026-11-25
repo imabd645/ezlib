@@ -1,0 +1,11 @@
+{
+    "name": "uuid",
+    "version": "1.0.2",
+    "description": "RFC 4122 UUID v4 (random) and RFC 9562 UUID v7 (time-ordered sortable) generation for EZ",
+    "author": "Abdullah Masood",
+    "main": "main.ez",
+    "repository": "https://github.com/imabd645/EZ",
+    "keywords": ["uuid", "guid", "v4", "v7", "random", "unique-id", "identifier"],
+    "license": "MIT",
+    "dependencies": {}
+}

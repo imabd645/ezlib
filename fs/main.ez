@@ -1,9 +1,10 @@
-# ============================================================================
-# FS - Advanced Native File System Library for EZ Language
-# Entirely decoupled from C++ std::filesystem, relying natively on Kernel32 FFI
-# ============================================================================
+// ============================================================================
+// FS - Advanced Native File System Library for EZ Language
+// Entirely decoupled from C++ std::filesystem, relying natively on Kernel32 FFI
+// ============================================================================
 
 __k32 = os_load_lib("Kernel32.dll")
+when __k32 == 0 { throw "fs: Kernel32.dll not found" }
 
 export model FSFFI {
     static getFileAttr = os_get_func(__k32, "GetFileAttributesA")
@@ -11,19 +12,40 @@ export model FSFFI {
     static removeDir = os_get_func(__k32, "RemoveDirectoryA")
     static copyFile = os_get_func(__k32, "CopyFileA")
     static moveFile = os_get_func(__k32, "MoveFileA")
+    static moveFileEx = os_get_func(__k32, "MoveFileExA")
     static deleteFile = os_get_func(__k32, "DeleteFileA")
     static findFirstFile = os_get_func(__k32, "FindFirstFileA")
     static findNextFile = os_get_func(__k32, "FindNextFileA")
     static findClose = os_get_func(__k32, "FindClose")
+    static getFullPathName = os_get_func(__k32, "GetFullPathNameA")
+    static getLastError = os_get_func(__k32, "GetLastError")
 }
 
-# GetFileAttributesA reports a missing path as INVALID_FILE_ATTRIBUTES, which is
-# 0xFFFFFFFF. The FFI hands that back as the UNSIGNED value 4294967295, never as
-# -1, so every `attr != -1` test below used to succeed for paths that do not
-# exist. The damage was not limited to exists() returning true for everything:
-# 0xFFFFFFFF also has the directory bit set, so isDir() claimed any missing path
-# was a directory, and remove() consequently called RemoveDirectoryA on ordinary
-# files and always failed. Normalising to -1 here keeps the comparisons honest.
+// Same class of issue found (and fixed) elsewhere in this library's own
+// history, and in the audio/webcam libraries: Kernel32.dll loaded, but that
+// didn't guarantee every entry point below actually existed in it. A missing
+// function silently became a null pointer and every os_call against it
+// targeted address 0 instead of failing with a message.
+when FSFFI.getFileAttr == 0 { throw "fs: GetFileAttributesA not found in Kernel32.dll" }
+when FSFFI.createDir == 0 { throw "fs: CreateDirectoryA not found in Kernel32.dll" }
+when FSFFI.removeDir == 0 { throw "fs: RemoveDirectoryA not found in Kernel32.dll" }
+when FSFFI.copyFile == 0 { throw "fs: CopyFileA not found in Kernel32.dll" }
+when FSFFI.moveFile == 0 { throw "fs: MoveFileA not found in Kernel32.dll" }
+when FSFFI.moveFileEx == 0 { throw "fs: MoveFileExA not found in Kernel32.dll" }
+when FSFFI.deleteFile == 0 { throw "fs: DeleteFileA not found in Kernel32.dll" }
+when FSFFI.findFirstFile == 0 { throw "fs: FindFirstFileA not found in Kernel32.dll" }
+when FSFFI.findNextFile == 0 { throw "fs: FindNextFileA not found in Kernel32.dll" }
+when FSFFI.findClose == 0 { throw "fs: FindClose not found in Kernel32.dll" }
+when FSFFI.getFullPathName == 0 { throw "fs: GetFullPathNameA not found in Kernel32.dll" }
+when FSFFI.getLastError == 0 { throw "fs: GetLastError not found in Kernel32.dll" }
+
+// GetFileAttributesA reports a missing path as INVALID_FILE_ATTRIBUTES, which is
+// 0xFFFFFFFF. The FFI hands that back as the UNSIGNED value 4294967295, never as
+// -1, so every `attr != -1` test below used to succeed for paths that do not
+// exist. The damage was not limited to exists() returning true for everything:
+// 0xFFFFFFFF also has the directory bit set, so isDir() claimed any missing path
+// was a directory, and remove() consequently called RemoveDirectoryA on ordinary
+// files and always failed. Normalising to -1 here keeps the comparisons honest.
 _FS_INVALID_ATTR = 4294967295
 
 task _attrOf(path) {
@@ -32,43 +54,128 @@ task _attrOf(path) {
     give raw
 }
 
-# Creates a new directory at the specified path.
-# Returns `true` if successful, `false` otherwise.
-# Example: `fs.mkdir("C:\\temp\\new_folder")`
-export task mkdir(path) { 
-    give os_call(FSFFI.createDir, "int", path, 0) != 0 
+// FindFirstFileA returns INVALID_HANDLE_VALUE (-1) on failure -- and the
+// handle comparisons below (listDir/size/modifiedTime) used to be a bare
+// `hFind == -1`. That is exactly the same class of bug _attrOf() above was
+// already written to guard against: if this FFI's "ptr" return type has the
+// same unsigned-representation quirk "int" had, a bare -1 comparison never
+// matches, and every failed FindFirstFileA call reads garbage struct data
+// out of an uninitialized buffer instead of being treated as "not found".
+// This checks both the 32-bit and 64-bit unsigned representations of -1, in
+// addition to -1 itself, so it's correct regardless of which one "ptr"
+// actually produces here -- this library has no way to test which on any
+// given machine, so the check doesn't rely on knowing.
+_FS_INVALID_HANDLE_32 = 4294967295
+_FS_INVALID_HANDLE_64 = 18446744073709551615
+
+task _isInvalidHandle(h) {
+    give h == -1 or h == _FS_INVALID_HANDLE_32 or h == _FS_INVALID_HANDLE_64
 }
 
-# Checks if a file or directory exists at the given path.
-# Returns `true` if it exists, `false` if it cannot be found.
+// ── Error diagnostics ────────────────────────────────────────────────────
+// Windows' GetLastError() code from the most recent failing call, captured
+// immediately after that call (before anything else can reset it). Not
+// passed through FormatMessageA for human-readable text -- that needs
+// message-table flags this library has no way to verify are right without
+// testing against real Windows error tables, so a numeric code plus a
+// plain description of *what operation* failed is what's offered, matching
+// the lastErrorText() pattern in the audio and webcam libraries.
+_fsLastError = ""
+_fsLastErrorCode = 0
+
+task _setError(desc) {
+    _fsLastErrorCode = os_call(FSFFI.getLastError, "int")
+    _fsLastError = desc
+}
+
+task _clearError() {
+    _fsLastError = ""
+    _fsLastErrorCode = 0
+}
+
+export task lastError() { give _fsLastError }
+export task lastErrorCode() { give _fsLastErrorCode }
+
+// Runtime self-check for whether EZ's number type can exactly represent
+// integers above 2^53 -- which is exactly what modifiedTime()'s FILETIME
+// arithmetic needs (100-nanosecond ticks since 1601 for any modern date are
+// already past that point). If this returns true, integers above 2^53 are
+// being silently rounded, consistent with IEEE-754 double storage, and
+// modifiedTime() results may be off by anywhere from milliseconds to whole
+// seconds -- every call, not an edge case. If it returns false, EZ has
+// wider integer support and modifiedTime() is fine as written.
+//
+// This library intentionally does NOT attempt to work around that
+// arithmetic blindly: a "fix" written without knowing whether the
+// precision loss is real would just be a different guess, possibly a worse
+// one. Run this once and check before trusting modifiedTime() on a machine
+// where you haven't already confirmed it's accurate.
+export task _hasFloat64PrecisionLimit() {
+    big = 9007199254740992          // 2^53
+    give (big + 1) == big
+}
+
+// Creates a new directory at the specified path.
+// Returns `true` if successful, `false` otherwise.
+// Example: `fs.mkdir("C:\\temp\\new_folder")`
+export task mkdir(path) {
+    ok = os_call(FSFFI.createDir, "int", path, 0) != 0
+    when not ok { _setError("mkdir failed: " + str(path)) }
+    other { _clearError() }
+    give ok
+}
+
+// Like mkdir(), but creates any missing parent directories along the way
+// (mkdir -p) instead of failing when they don't already exist.
+export task mkdirAll(path) {
+    p = str(path)
+    when exists(p) { give isDir(p) }
+    parent = dirname(p)
+    when len(parent) > 0 and not exists(parent) {
+        when not mkdirAll(parent) { give false }
+    }
+    give mkdir(p)
+}
+
+// Checks if a file or directory exists at the given path.
+// Returns `true` if it exists, `false` if it cannot be found.
 export task exists(path) { 
     attr = _attrOf(path)
     give attr != -1
 }
 
-# Determines if the specified path points to a directory.
-# Returns `true` if it is a directory, `false` if it is a file or doesn't exist.
+// Determines if the specified path points to a directory.
+// Returns `true` if it is a directory, `false` if it is a file or doesn't exist.
 export task isDir(path) { 
     attr = _attrOf(path)
     when attr == -1 { give false }
-    give (attr & 16) != 0 # FILE_ATTRIBUTE_DIRECTORY
+    give (attr & 16) != 0 // FILE_ATTRIBUTE_DIRECTORY
 }
 
-# Lists all files and directories inside the given path.
-# Returns an array of strings representing the names of the contents.
-# The special `.` and `..` directories are automatically excluded.
-export task listDir(path) {
-    query = path + "\\*"
-    buf = os_alloc(320) # Extrapolated WIN32_FIND_DATAA structure heap byte offset
+// Determines if the specified path points to an ordinary file.
+// Returns `false` for a directory or a path that doesn't exist.
+export task isFile(path) {
+    attr = _attrOf(path)
+    when attr == -1 { give false }
+    give (attr & 16) == 0
+}
+
+// Lists names of files and directories directly inside `path`, optionally
+// filtered by a glob `pattern` (Win32's native FindFirstFileA matching --
+// e.g. "*.txt"). Defaults to "*", the original behavior. `.` and `..` are
+// always excluded.
+export task listDir(path, pattern = "*") {
+    query = join(path, pattern)
+    buf = os_alloc(320) // Extrapolated WIN32_FIND_DATAA structure heap byte offset
     hFind = os_call(FSFFI.findFirstFile, "ptr", query, buf)
-    
-    when hFind == -1 { 
+
+    when _isInvalidHandle(hFind) {
         os_free(buf)
         give [] 
     }
     
     arr = []
-    nameOffset = 44 # WIN32_FIND_DATAA.cFileName starts at relative offset 44
+    nameOffset = 44 // WIN32_FIND_DATAA.cFileName starts at relative offset 44
     
     while true {
         name = os_read_string_ptr(buf + nameOffset)
@@ -85,28 +192,76 @@ export task listDir(path) {
     give arr
 }
 
-# Copies a file from `src` to `dest`.
-# If `dest` already exists, it will be overwritten.
-# Returns `true` on success, `false` on failure.
+// Copies a file from `src` to `dest`.
+// If `dest` already exists, it will be overwritten.
+// Returns `true` on success, `false` on failure.
 export task copy(src, dest) {
-    # copyFile arguments: source, dest, failIfExists (0 = overwrite)
-    give os_call(FSFFI.copyFile, "int", src, dest, 0) != 0
+    // copyFile arguments: source, dest, failIfExists (0 = overwrite)
+    ok = os_call(FSFFI.copyFile, "int", src, dest, 0) != 0
+    when not ok { _setError("copy failed: " + str(src) + " -> " + str(dest)) }
+    other { _clearError() }
+    give ok
 }
 
-# Moves a file or directory from `src` to `dest`.
-# Can also be used to rename files.
-# Returns `true` on success, `false` on failure.
-export task move(src, dest) {
-    give os_call(FSFFI.moveFile, "int", src, dest) != 0
+// Recursively copies a directory tree, or a single file if `src` is a file
+// (in which case this is the same as copy()). `dest` is created if it
+// doesn't already exist. Returns `true` only if every file in the tree
+// copied successfully.
+export task copyAll(src, dest) {
+    when not exists(src) {
+        _setError("copyAll: source does not exist: " + str(src))
+        give false
+    }
+    when not isDir(src) { give copy(src, dest) }
+    when not exists(dest) {
+        when not mkdirAll(dest) { give false }
+    }
+    ok = true
+    entries = listDir(src)
+    get name in entries {
+        s = join(src, name)
+        d = join(dest, name)
+        when isDir(s) {
+            when not copyAll(s, d) { ok = false }
+        } other {
+            when not copy(s, d) { ok = false }
+        }
+    }
+    give ok
 }
 
-# Deletes a file or an empty directory at the given path.
-# Returns `true` if successfully deleted, `false` otherwise.
-# Deletes a file or directory, and also keeps the builtin's array form.
-#
-# `remove` is a builtin that drops an element from a list. Defining it here
-# took the name over for the whole process, so `use "fs"` broke every later
-# remove(array, index) -- including inside other packages.
+// Moves (or renames) a file or directory from `src` to `dest`.
+//
+// `overwrite` defaults to true, matching copy()'s always-overwrite
+// behavior above, so the two act consistently -- the underlying Win32
+// calls don't agree by default (MoveFileA fails if `dest` exists;
+// CopyFileA's failIfExists is explicitly set to 0 above), which was the
+// original asymmetry: copy() could replace an existing file, move()
+// couldn't. Pass `overwrite = false` to get plain MoveFileA's original
+// fail-if-exists behavior back.
+export task move(src, dest, overwrite = true) {
+    ok = false
+    when overwrite {
+        // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_COPY_ALLOWED (0x2) --
+        // the second flag keeps cross-volume moves working the way plain
+        // MoveFileA already did, since MoveFileExA doesn't do that
+        // fallback unless asked.
+        ok = os_call(FSFFI.moveFileEx, "int", src, dest, 3) != 0
+    } other {
+        ok = os_call(FSFFI.moveFile, "int", src, dest) != 0
+    }
+    when not ok { _setError("move failed: " + str(src) + " -> " + str(dest)) }
+    other { _clearError() }
+    give ok
+}
+
+// Deletes a file or an empty directory at the given path.
+// Returns `true` if successfully deleted, `false` otherwise.
+// Deletes a file or directory, and also keeps the builtin's array form.
+//
+// `remove` is a builtin that drops an element from a list. Defining it here
+// took the name over for the whole process, so `use "fs"` broke every later
+// remove(array, index) -- including inside other packages.
 export task remove(path, index = nil) {
     when typeOf(path) == "array" {
         kept = []
@@ -115,33 +270,58 @@ export task remove(path, index = nil) {
             when at != index { push(kept, item) }
             at = at + 1
         }
-        # The builtin mutates in place and returns the list.
+        // The builtin mutates in place and returns the list.
         while len(path) > 0 { pop(path) }
         get item in kept { push(path, item) }
         give path
     }
     attr = _attrOf(path)
     when attr != -1 {
+        ok = false
         when (attr & 16) != 0 {
-            give os_call(FSFFI.removeDir, "int", path) != 0
+            ok = os_call(FSFFI.removeDir, "int", path) != 0
         } other {
-            give os_call(FSFFI.deleteFile, "int", path) != 0
+            ok = os_call(FSFFI.deleteFile, "int", path) != 0
         }
+        when not ok { _setError("remove failed: " + str(path)) }
+        other { _clearError() }
+        give ok
     }
     give false
 }
 
-# Gets the size of the file in bytes.
-# Returns the file size as an integer, or `-1` if the file doesn't exist.
+// Recursively deletes a file or directory tree (rm -rf). A missing path is
+// treated as already-removed and returns true, matching the rest of this
+// library's "not found is not a failure to delete it" convention. Returns
+// `true` only if everything under `path` was successfully removed.
+export task removeAll(path) {
+    when not exists(path) { give true }
+    when not isDir(path) { give remove(path) }
+    ok = true
+    entries = listDir(path)
+    get name in entries {
+        full = join(path, name)
+        when isDir(full) {
+            when not removeAll(full) { ok = false }
+        } other {
+            when not remove(full) { ok = false }
+        }
+    }
+    when ok { give remove(path) }
+    give false
+}
+
+// Gets the size of the file in bytes.
+// Returns the file size as an integer, or `-1` if the file doesn't exist.
 export task size(path) {
     buf = os_alloc(320)
     hFind = os_call(FSFFI.findFirstFile, "ptr", path, buf)
-    when hFind != -1 {
+    when not _isInvalidHandle(hFind) {
         os_call(FSFFI.findClose, "int", hFind)
         
-        # Extract 32-bit File Size chunks securely from heap
+        // Extract 32-bit File Size chunks securely from heap
         lowObj = os_read_uint64(buf, 32)
-        # FFI primitive os_read_uint64 doesn't support 32-bit mask implicitly, so isolate it manually utilizing bitwise math logic natively.
+        // FFI primitive os_read_uint64 doesn't support 32-bit mask implicitly, so isolate it manually utilizing bitwise math logic natively.
         low = lowObj & 4294967295
         
         highObj = os_read_uint64(buf, 28)
@@ -155,16 +335,21 @@ export task size(path) {
     give -1
 }
 
-# Gets the last modified time of the file.
-# Returns the time in milliseconds since the Unix epoch (1970).
+// Gets the last modified time of the file.
+// Returns the time in milliseconds since the Unix epoch (1970).
+//
+// See _hasFloat64PrecisionLimit() above before trusting this on a machine
+// you haven't already checked -- the tick counts involved here are large
+// enough that they may already exceed what EZ's number type can represent
+// exactly, independent of anything this library does with them.
 export task modifiedTime(path) {
     buf = os_alloc(320)
     hFind = os_call(FSFFI.findFirstFile, "ptr", path, buf)
-    when hFind != -1 {
+    when not _isInvalidHandle(hFind) {
         os_call(FSFFI.findClose, "int", hFind)
         
-        # ftLastWriteTime exists identically formatted at exact offset 20.
-        # Convert 100-nanosecond Windows epoch (1601) integer mapping locally to standardized Unix (1970).
+        // ftLastWriteTime exists identically formatted at exact offset 20.
+        // Convert 100-nanosecond Windows epoch (1601) integer mapping locally to standardized Unix (1970).
         windowsTicks = os_read_uint64(buf, 20)
         unixTicks = windowsTicks - 116444736000000000
         epochMs = unixTicks / 10000
@@ -176,22 +361,106 @@ export task modifiedTime(path) {
     give -1
 }
 
-# readFile / writeFile / appendFile are deliberately NOT re-exported here.
-#
-# They used to be, as pass-through wrappers:
-#
-#     export task readFile(path) { give readFile(path) }
-#
-# Defining a task with the name of an existing builtin takes over that name for
-# the whole process, so the body called ITSELF. `use "fs"` therefore replaced
-# readFile, writeFile and appendFile with three functions that recurse until
-# the process dies -- and because `os` depends on this package, `use "os"` did
-# the same. A program that read a file after either import simply hung.
-#
-# The builtins are global already; there was never anything to re-export. Use
-# them directly:
-#
-#     content = readFile(path)
-#     writeFile(path, content)
-#     appendFile(path, content)
+// Resolves `path` (which may be relative or contain "." / "..") to a full
+// absolute path, the way Windows itself would interpret it -- without
+// requiring the path to actually exist. Returns `nil` if Windows can't
+// resolve it (e.g. a malformed path).
+export task absolutePath(path) {
+    buf = os_alloc(1024)
+    written = os_call(FSFFI.getFullPathName, "int", str(path), 1024, buf, 0)
+    when written == 0 {
+        _setError("absolutePath failed: " + str(path))
+        os_free(buf)
+        give nil
+    }
+    result = os_read_string_ptr(buf)
+    os_free(buf)
+    _clearError()
+    give result
+}
 
+// ── Path helpers ─────────────────────────────────────────────────────────
+// String manipulation only -- none of these touch the filesystem or
+// require the path to exist.
+
+// Joins two path segments with a single backslash, without producing a
+// doubled separator if `a` already ends in one.
+export task join(a, b) {
+    left = str(a)
+    right = str(b)
+    when len(left) == 0 { give right }
+    when len(right) == 0 { give left }
+    when substr(left, len(left) - 1, 1) == "\\" { give left + right }
+    give left + "\\" + right
+}
+
+// Joins any number of path segments given as an array, left to right.
+export task joinAll(parts) {
+    when len(parts) == 0 { give "" }
+    result = str(parts[0])
+    i = 1
+    while i < len(parts) {
+        result = join(result, parts[i])
+        i = i + 1
+    }
+    give result
+}
+
+// Everything before the final path separator. Returns "" if `path` has no
+// separator (it's already just a bare name). Accepts either "\" or "/".
+export task dirname(path) {
+    p = str(path)
+    i = len(p) - 1
+    while i >= 0 {
+        c = substr(p, i, 1)
+        when c == "\\" or c == "/" { give substr(p, 0, i) }
+        i = i - 1
+    }
+    give ""
+}
+
+// Everything after the final path separator. Returns the whole string if
+// `path` has no separator. Accepts either "\" or "/".
+export task basename(path) {
+    p = str(path)
+    i = len(p) - 1
+    while i >= 0 {
+        c = substr(p, i, 1)
+        when c == "\\" or c == "/" { give substr(p, i + 1, len(p) - i - 1) }
+        i = i - 1
+    }
+    give p
+}
+
+// The extension of `path`, including the leading dot (e.g. ".txt"), or ""
+// if it has none. Only looks within the final path segment, so
+// "a.b\\file" correctly returns "" rather than ".b\\file".
+export task extname(path) {
+    b = basename(path)
+    i = len(b) - 1
+    while i >= 0 {
+        c = substr(b, i, 1)
+        when c == "." { give substr(b, i, len(b) - i) }
+        i = i - 1
+    }
+    give ""
+}
+
+// readFile / writeFile / appendFile are deliberately NOT re-exported here.
+//
+// They used to be, as pass-through wrappers:
+//
+//     export task readFile(path) { give readFile(path) }
+//
+// Defining a task with the name of an existing builtin takes over that name for
+// the whole process, so the body called ITSELF. `use "fs"` therefore replaced
+// readFile, writeFile and appendFile with three functions that recurse until
+// the process dies -- and because `os` depends on this package, `use "os"` did
+// the same. A program that read a file after either import simply hung.
+//
+// The builtins are global already; there was never anything to re-export. Use
+// them directly:
+//
+//     content = readFile(path)
+//     writeFile(path, content)
+//     appendFile(path, content)

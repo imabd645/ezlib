@@ -1,0 +1,227 @@
+// ============================================================================
+// uuid / test_uuid.ez — Full Test Suite for EZ UUID Suite (v4 / v7)
+// ============================================================================
+
+use "main.ez"
+
+__pass = 0
+__fail = 0
+
+task assert(cond, name) {
+    when cond {
+        __pass = __pass + 1
+    } other {
+        __fail = __fail + 1
+        out "  FAIL: " + name
+    }
+}
+
+task assertEq(actual, expected, name) {
+    when str(actual) == str(expected) {
+        __pass = __pass + 1
+    } other {
+        __fail = __fail + 1
+        out "  FAIL: " + name + " (expected: '" + str(expected) + "', got: '" + str(actual) + "')"
+    }
+}
+
+// ── 1. UUID v4 Tests ────────────────────────────────────────────────────────
+out "--- 1. Testing UUID v4 (RFC 4122) ---"
+v4 = UUID.v4()
+assert(len(v4) == 36, "v4 length is 36")
+assert(substr(v4, 8, 1) == "-", "v4 dash 1 at 8")
+assert(substr(v4, 13, 1) == "-", "v4 dash 2 at 13")
+assert(substr(v4, 18, 1) == "-", "v4 dash 3 at 18")
+assert(substr(v4, 23, 1) == "-", "v4 dash 4 at 23")
+assert(substr(v4, 14, 1) == "4", "v4 version nibble is 4")
+
+varChar = substr(v4, 19, 1)
+assert(varChar == "8" or varChar == "9" or varChar == "a" or varChar == "b", "v4 variant nibble is 8, 9, a, or b")
+
+assert(UUID.validate(v4), "UUID.validate(v4) is true")
+assert(UUID.validateV4(v4), "UUID.validateV4(v4) is true")
+assert(not UUID.validateV7(v4), "UUID.validateV7(v4) is false")
+assertEq(UUID.version(v4), 4, "UUID.version(v4) is 4")
+assertEq(UUID.variant(v4), "RFC4122", "UUID.variant(v4) is RFC4122")
+
+// Uniqueness check for 100 v4 UUIDs
+seen = {}
+collision = false
+repeat i = 0 to 99 {
+    id = UUID.v4()
+    when has_key(seen, id) {
+        collision = true
+        break
+    }
+    seen[id] = true
+}
+assert(not collision, "100 generated v4 UUIDs are unique (no collisions)")
+
+// ── 2. UUID v7 Tests ────────────────────────────────────────────────────────
+out "--- 2. Testing UUID v7 (RFC 9562) ---"
+nowStart = DateTime().timestamp()
+v7 = UUID.v7()
+nowEnd = DateTime().timestamp()
+
+assert(len(v7) == 36, "v7 length is 36")
+assert(substr(v7, 14, 1) == "7", "v7 version nibble is 7")
+varChar7 = substr(v7, 19, 1)
+assert(varChar7 == "8" or varChar7 == "9" or varChar7 == "a" or varChar7 == "b", "v7 variant nibble is 8, 9, a, or b")
+
+assert(UUID.validate(v7), "UUID.validate(v7) is true")
+assert(UUID.validateV7(v7), "UUID.validateV7(v7) is true")
+assert(not UUID.validateV4(v7), "UUID.validateV4(v7) is false")
+assertEq(UUID.version(v7), 7, "UUID.version(v7) is 7")
+assertEq(UUID.variant(v7), "RFC4122", "UUID.variant(v7) is RFC4122")
+
+ts = UUID.getTimestamp(v7)
+assert(ts != nil, "UUID.getTimestamp(v7) is not nil")
+assert(ts >= nowStart and ts <= nowEnd + 50, "extracted timestamp is within expected clock bounds")
+
+dt = UUID.getDate(v7)
+assert(dt != nil, "UUID.getDate(v7) returns DateTime instance")
+assert(dt.year() >= 2026, "UUID.getDate(v7).year() >= 2026")
+
+// Custom timestamp v7 test
+customMs = 1700000000000
+customV7 = UUID.v7(customMs)
+assertEq(UUID.getTimestamp(customV7), customMs, "Custom timestamp preserved exactly in v7")
+assertEq(UUID.version(customV7), 7, "Custom timestamp v7 has version 7")
+
+// Monotonic sorting of 100 v7 UUIDs generated sequentially
+monotonic = true
+v7List = []
+repeat i = 0 to 99 {
+    push(v7List, UUID.v7())
+}
+repeat i = 0 to 98 {
+    when v7List[i] >= v7List[i + 1] {
+        monotonic = false
+        break
+    }
+}
+assert(monotonic, "100 UUIDv7 generated in tight loop are strictly monotonically ascending")
+
+// ── 3. Nil and Max Constants ────────────────────────────────────────────────
+out "--- 3. Testing Nil and Max UUIDs ---"
+assertEq(UUID.NIL, "00000000-0000-0000-0000-000000000000", "UUID.NIL constant")
+assertEq(UUID.MAX, "ffffffff-ffff-ffff-ffff-ffffffffffff", "UUID.MAX constant")
+assertEq(UUID.nilUuid(), UUID.NIL, "UUID.nilUuid() returns NIL")
+assertEq(UUID.maxUuid(), UUID.MAX, "UUID.maxUuid() returns MAX")
+assert(UUID.isValid(UUID.NIL), "UUID.NIL is valid format")
+assert(UUID.isValid(UUID.MAX), "UUID.MAX is valid format")
+
+// ── 4. Parsing, Stringify, Hex Conversions ──────────────────────────────────
+out "--- 4. Testing Conversions and Formatting ---"
+testId = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+bytes = UUID.parse(testId)
+assertEq(len(bytes), 16, "UUID.parse() returns 16 bytes")
+assertEq(bytes[0], 244, "first byte is 0xF4 (244)")
+assertEq(bytes[15], 121, "last byte is 0x79 (121)")
+
+strBack = UUID.stringify(bytes)
+assertEq(strBack, testId, "UUID.stringify(bytes) roundtrips to original string")
+
+hexOnly = UUID.toHex(testId)
+assertEq(hexOnly, "f47ac10b58cc4372a5670e02b2c3d479", "UUID.toHex() strips dashes")
+fromHexBack = UUID.fromHex(hexOnly)
+assertEq(fromHexBack, testId, "UUID.fromHex() formats back to canonical dashed UUID")
+
+// Cleaning formatting wrappers
+assert(UUID.isValid("{" + testId + "}"), "isValid handles {curly braces}")
+assert(UUID.isValid("urn:uuid:" + testId), "isValid handles urn:uuid: prefix")
+assert(UUID.isValid("  " + testId + "  "), "isValid handles leading/trailing whitespace")
+
+// Case-insensitive comparisons
+assert(UUID.equal(testId, "F47AC10B-58CC-4372-A567-0E02B2C3D479"), "UUID.equal case-insensitive")
+assertEq(UUID.compare("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"), -1, "UUID.compare less-than")
+assertEq(UUID.compare("00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000001"), 1, "UUID.compare greater-than")
+assertEq(UUID.compare(testId, testId), 0, "UUID.compare equal")
+
+// Instance and mixed-type comparison tests
+instA = UUID(testId)
+instB = UUID(bytes)
+assertEq(UUID.compare(instA, instB), 0, "UUID.compare between instances")
+assertEq(UUID.compare(instA, testId), 0, "UUID.compare instance vs string")
+assertEq(UUID.compare(testId, instA), 0, "UUID.compare string vs instance")
+assertEq(UUID.compare(instA, bytes), 0, "UUID.compare instance vs byte array")
+assert(UUID.equal(instA, instB), "UUID.equal between instances")
+assertEq(UUID.version(instA), 4, "UUID.version on instance")
+assertEq(UUID.variant(instA), "RFC4122", "UUID.variant on instance")
+
+// ── 5. UUID Instance / Model API ────────────────────────────────────────────
+out "--- 5. Testing UUID Instance API ---"
+uDefault = UUID()
+assert(UUID.validateV4(uDefault.toString()), "default UUID() instance produces valid v4")
+
+uObj = UUID(testId)
+assertEq(uObj.toString(), testId, "uObj.toString() matches testId")
+assertEq(len(uObj.toBytes()), 16, "uObj.toBytes() length is 16")
+assertEq(uObj.toHex(), hexOnly, "uObj.toHex() matches hexOnly")
+assertEq(uObj.getVersion(), 4, "uObj.getVersion() is 4")
+assertEq(uObj.getVariant(), "RFC4122", "uObj.getVariant() is RFC4122")
+assert(uObj.equals(testId), "uObj.equals(string) is true")
+assert(uObj.equals(UUID(testId)), "uObj.equals(UUID instance) is true")
+assertEq(uObj.compareTo(testId), 0, "uObj.compareTo() is 0 for same UUID")
+
+uFromBytes = UUID(bytes)
+assertEq(uFromBytes.toString(), testId, "UUID constructed from 16-byte array")
+
+// ── 6. Convenience Functions ────────────────────────────────────────────────
+out "--- 6. Testing Convenience Top-Level Functions ---"
+assert(UUID.validateV4(uuidv4()), "uuidv4() top-level function")
+assert(UUID.validateV7(uuidv7()), "uuidv7() top-level function")
+assert(UUID.validateV4(uuid()), "uuid() alias top-level function")
+assert(uuidValidate(testId), "uuidValidate() top-level function")
+assertEq(len(uuidParse(testId)), 16, "uuidParse() top-level function")
+assertEq(uuidStringify(bytes), testId, "uuidStringify() top-level function")
+assertEq(uuidVersion(testId), 4, "uuidVersion() top-level function")
+
+// ── 7. Error Handling & Validation Edge Cases ───────────────────────────────
+out "--- 7. Testing Validation & Error Handling ---"
+assert(not UUID.isValid(""), "empty string is invalid")
+assert(not UUID.isValid("not-a-uuid"), "arbitrary text is invalid")
+assert(not UUID.isValid("f47ac10b-58cc-4372-a567-0e02b2c3d47g"), "invalid character 'g' is rejected")
+assert(not UUID.isValid("f47ac10b-58cc-4372-a567-0e02b2c3d47"), "too short is rejected")
+assert(not UUID.isValid("f47ac10b-58cc-4372-a567-0e02b2c3d4799"), "too long is rejected")
+assert(not UUID.isValid(12345), "non-string is rejected")
+
+parseThrew = false
+try {
+    UUID.parse("invalid-uuid")
+} catch e {
+    parseThrew = true
+}
+assert(parseThrew, "UUID.parse() throws on invalid UUID")
+
+instThrew = false
+try {
+    UUID("bad-uuid-value")
+} catch e {
+    instThrew = true
+}
+assert(instThrew, "UUID constructor throws on invalid UUID string")
+
+hexThrew = false
+try {
+    UUID.fromHex("shorthex")
+} catch e {
+    hexThrew = true
+}
+assert(hexThrew, "UUID.fromHex() throws on non-32-char hex")
+
+// ── Test Summary ────────────────────────────────────────────────────────────
+out ""
+out "========================================="
+out "  UUID Package Test Suite (v4 / v7)"
+out "  PASSED: " + str(__pass)
+out "  FAILED: " + str(__fail)
+out "  TOTAL:  " + str(__pass + __fail)
+out "========================================="
+
+when __fail > 0 {
+    out "  *** SOME TESTS FAILED ***"
+    exit(1)
+} other {
+    out "  All tests passed successfully!"
+}

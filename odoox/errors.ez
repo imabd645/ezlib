@@ -151,8 +151,19 @@ task isServerFault(exceptionName) {
 // database on the server. Worth its own check even though isServerFault()
 // already catches psycopg2.OperationalError, because the message here can
 // carry a useful hint that a generic connection failure can't.
+//
+// This used to be a bare "contains both words" check, which meant any
+// ValidationError whose message happened to mention a field literally named
+// "database" alongside "does not exist" would get misclassified as a
+// ServerError -- and ServerError is the one type rpcCall() auto-retries, so
+// a misclassification here could turn into a duplicate write on retry.
+// Requiring the psycopg2-style `database "name"` quoting, in that order,
+// makes the match specific enough to only fire on the real FATAL message.
 task isDatabaseNotFound(detail) {
-    give contains(detail, "does not exist") and contains(detail, "database")
+    when not contains(detail, "database") { give false }
+    when not contains(detail, "does not exist") { give false }
+    when not contains(detail, "\"") { give false }
+    give indexOf(detail, "database") < indexOf(detail, "does not exist")
 }
 
 task errorDetail(err) {

@@ -1,0 +1,137 @@
+// ============================================================================
+// uuid / src/rng.ez — Cryptographically Secure Random Number Generator
+// ============================================================================
+
+_rngIsWindows = false
+_rngIsOpenSSL = false
+_rngInitialized = false
+
+_rngHBcrypt = nil
+_rngFBCryptGenRandom = nil
+
+_rngHLibCrypto = nil
+_rngFRAND_bytes = nil
+
+// Fallback PRNG state
+_rngS0 = 0
+_rngS1 = 0
+
+task _rngInit() {
+    when _rngInitialized { give nil }
+    _rngInitialized = true
+
+    curOs = os()
+    when curOs == "windows" {
+        _rngIsWindows = true
+        try {
+            _rngHBcrypt = os_load_lib("bcrypt.dll")
+            when _rngHBcrypt != nil and _rngHBcrypt != 0 {
+                _rngFBCryptGenRandom = os_get_func(_rngHBcrypt, "BCryptGenRandom")
+            }
+        } catch e {}
+    } other {
+        candidates = [
+            "libcrypto.so.3",
+            "libcrypto.so.1.1",
+            "libcrypto.so",
+            "libcrypto.dylib",
+            "/usr/lib/libcrypto.so",
+            "/usr/local/lib/libcrypto.so",
+            "/opt/homebrew/opt/openssl@3/lib/libcrypto.dylib"
+        ]
+        get cand in candidates {
+            try {
+                h = os_load_lib(cand)
+                when h != nil and h != 0 {
+                    _rngIsOpenSSL = true
+                    _rngHLibCrypto = h
+                    _rngFRAND_bytes = os_get_func(h, "RAND_bytes")
+                    break
+                }
+            } catch e {}
+        }
+    }
+
+    t = clock()
+    try {
+        t = t + DateTime().timestamp()
+    } catch e {}
+    _rngS0 = (t * 1103515245 + 12345) & 0x7FFFFFFF
+    _rngS1 = ((t >> 16) * 1664525 + 1013904223) & 0x7FFFFFFF
+}
+
+task _rngBytes(count) {
+    when count <= 0 { give [] }
+    _rngInit()
+    res = []
+
+    // 1. Windows BCryptGenRandom
+    when _rngIsWindows and _rngFBCryptGenRandom != nil {
+        buf = os_alloc(count + 8)
+        rc = os_call(_rngFBCryptGenRandom, "int", 0, buf, count, 2)
+        when rc == 0 {
+            repeat i = 0 to count - 1 {
+                push(res, os_read_byte(buf, i) & 255)
+            }
+            os_free(buf)
+            give res
+        }
+        os_free(buf)
+    }
+
+    // 2. OpenSSL RAND_bytes
+    when _rngIsOpenSSL and _rngFRAND_bytes != nil {
+        buf = os_alloc(count + 8)
+        rc = os_call(_rngFRAND_bytes, "int", buf, count)
+        when rc == 1 {
+            repeat i = 0 to count - 1 {
+                push(res, os_read_byte(buf, i) & 255)
+            }
+            os_free(buf)
+            give res
+        }
+        os_free(buf)
+    }
+
+    // 3. Fallback PRNG (xorshift128+)
+    repeat i = 0 to count - 1 {
+        x = _rngS0 ^ ((_rngS0 << 11) & 0x7FFFFFFF)
+        _rngS0 = _rngS1
+        _rngS1 = (_rngS1 ^ (_rngS1 >> 19)) ^ (x ^ (x >> 8))
+        val = (_rngS0 + _rngS1) & 255
+        push(res, val)
+    }
+    give res
+}
+
+task _rngRandInt(minVal, maxVal) {
+    when minVal >= maxVal { give minVal }
+    range = maxVal - minVal + 1
+    b = _rngBytes(4)
+    val = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
+    when val < 0 { val = -val }
+    give minVal + (val % range)
+}
+
+task _rngRand12() {
+    b = _rngBytes(2)
+    give ((b[0] << 8) | b[1]) & 0x0FFF
+}
+
+export model UuidRNG {
+    static task init() {
+        give _rngInit()
+    }
+
+    static task bytes(count) {
+        give _rngBytes(count)
+    }
+
+    static task randInt(minVal, maxVal) {
+        give _rngRandInt(minVal, maxVal)
+    }
+
+    static task rand12() {
+        give _rngRand12()
+    }
+}

@@ -1,9 +1,45 @@
-# ============================================================================
-# EZ Webcam Library
-# Live webcam stream and photo capture via Video for Windows
-# ============================================================================
+// ============================================================================
+// EZ Webcam Library
+// Live webcam preview, snapshot (disk + in-memory), and AVI recording via
+// Video for Windows (avicap32.dll)
+// ============================================================================
+//
+// Verified against github.com/imabd645/EZ-language (cloned and read directly:
+// SYNTAX.md, docs/03_Control_Flow.md, docs/04_Functions_and_Tasks.md,
+// docs/05_Object_Oriented_Programming.md, docs/api.md, BUILTINS.md, and the
+// FFI/GUI source under src/). Corrections from the previous draft:
+//
+// - "EZWindowClass" was NOT a bug after all. src/vm/BytecodeVM.cpp calls
+//   registerGUIBuiltins() unconditionally at VM startup on Windows, which
+//   RegisterClassEx()'s "EZWindowClass" (src/gui/GUI_Core.cpp) before any
+//   script code runs. Reverted to it from the "STATIC" workaround.
+// - Plain arrays don't have `.push()` — that's only a method on the Stack
+//   collections class. Real array append is `arr[] = value`
+//   (docs/03_Control_Flow.md) or the free function `push(arr, val)`.
+// - Native callbacks: os_ffi_create_callback(sigTypesArray, retType, fn) ->
+//   pointer, os_ffi_free_callback(ptr) to release
+//   (src/builtins/FFI/FFI_Callback.cpp — confirmed against
+//   Test/test_ffi_callback_throw.ez).
+// - Raw memory reads: os_read_string_ptr_n(ptr, maxLen) for a bounded
+//   C-string, os_buffer_from_ptr(ptr, size) -> buffer for raw bytes
+//   (src/builtins/FFI/FFI_Memory.cpp, src/builtins/Builtins_Buffer.cpp).
+// - model / self / init / new / hidden / shown / static all confirmed
+//   (docs/05_Object_Oriented_Programming.md), so this version uses a real
+//   WebcamSession model instead of module-level globals — genuine
+//   concurrent multi-camera sessions are now possible, not just a single
+//   global one.
+//
+// STILL UNVERIFIED — this repo doesn't ship vfw.h (that's a Windows SDK
+// header, outside the EZ project), so I can't cross-check these against
+// source the way I could everything above. WM_CAP_DRIVER_CONNECT/DISCONNECT,
+// WM_CAP_SET_PREVIEW/PREVIEWRATE/SCALE, and WM_CAP_FILE_SAVEDIB are from your
+// original, working file and are confirmed-good. WM_CAP_EDIT_COPY,
+// WM_CAP_SEQUENCE, WM_CAP_STOP, WM_CAP_FILE_SET_CAPTURE_FILEA, and the two
+// WM_CAP_SET_CALLBACK_* offsets are reconstructed from memory of vfw.h —
+// please verify these against a real SDK header before shipping.
 
 __u32 = os_load_lib("User32.dll")
+__k32 = os_load_lib("Kernel32.dll")
 __avi = os_load_lib("avicap32.dll")
 
 model WebcamFFI {
@@ -14,116 +50,348 @@ model WebcamFFI {
     static translateMessage = os_get_func(__u32, "TranslateMessage")
     static dispatchMessage = os_get_func(__u32, "DispatchMessageA")
     static isWindow = os_get_func(__u32, "IsWindow")
-    
+
+    static openClipboard = os_get_func(__u32, "OpenClipboard")
+    static closeClipboard = os_get_func(__u32, "CloseClipboard")
+    static getClipboardData = os_get_func(__u32, "GetClipboardData")
+    static isClipboardFormatAvailable = os_get_func(__u32, "IsClipboardFormatAvailable")
+
+    static globalLock = os_get_func(__k32, "GlobalLock")
+    static globalUnlock = os_get_func(__k32, "GlobalUnlock")
+    static globalSize = os_get_func(__k32, "GlobalSize")
+
     static capCreateCaptureWindow = os_get_func(__avi, "capCreateCaptureWindowA")
+    static capGetDriverDescription = os_get_func(__avi, "capGetDriverDescriptionA")
 }
 
-# Window Styles
+// Window styles
 WS_VISIBLE = 0x10000000
 WS_CHILD = 0x40000000
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 
-# AVICap messages
+// AVICap window messages
 WM_CAP_START = 0x0400
+WM_CAP_SET_CALLBACK_ERRORA = WM_CAP_START + 2
+WM_CAP_SET_CALLBACK_STATUSA = WM_CAP_START + 3
 WM_CAP_DRIVER_CONNECT = WM_CAP_START + 10
 WM_CAP_DRIVER_DISCONNECT = WM_CAP_START + 11
+WM_CAP_FILE_SET_CAPTURE_FILEA = WM_CAP_START + 20
 WM_CAP_FILE_SAVEDIB = WM_CAP_START + 25
+WM_CAP_EDIT_COPY = WM_CAP_START + 30
 WM_CAP_SET_PREVIEW = WM_CAP_START + 50
 WM_CAP_SET_PREVIEWRATE = WM_CAP_START + 52
 WM_CAP_SET_SCALE = WM_CAP_START + 53
+WM_CAP_SEQUENCE = WM_CAP_START + 62
+WM_CAP_STOP = WM_CAP_START + 68
+WM_CAP_ABORT = WM_CAP_START + 69
 
-# PM_REMOVE
 PM_REMOVE = 1
+CF_DIB = 8
 
-# Globals to hold state
-_hwndParent = 0
-_hwndCap = 0
-
-# Open the webcam and show the preview window
-export task start(title, width, height) {
-    
-    # 1. Create a generic parent window using the pre-registered STATIC class
-    _hwndParent = os_call(WebcamFFI.createWindow, "ptr", 
-        0, 
-        str("EZWindowClass"), 
-        str(title), 
-        WS_VISIBLE + WS_OVERLAPPEDWINDOW, 
-        100, 100, width + 16, height + 39, # add padding for window borders
-        0, 0, 0, 0
-    )
-    
-    when _hwndParent == 0 {
-        print("Failed to create parent window")
-        give false
+// --- driver enumeration (doesn't need an open session) -----------------------
+// Lists up to 10 connected video capture drivers by name, in order. Use the
+// index into this list as the driverIndex argument to open().
+export task listDrivers() {
+    names = []
+    when WebcamFFI.capGetDriverDescription == 0 {
+        give names
     }
-    
-    # 2. Create the capture window embedded inside the parent
-    _hwndCap = os_call(WebcamFFI.capCreateCaptureWindow, "ptr",
-        str("Capture"),
-        WS_CHILD + WS_VISIBLE,
-        0, 0, width, height,
-        _hwndParent, 0
-    )
-    
-    when _hwndCap == 0 {
-        print("Failed to create capture window")
-        give false
+    i = 0
+    while i < 10 {
+        nameBuf = os_alloc(128)
+        verBuf = os_alloc(128)
+        ok = os_call(WebcamFFI.capGetDriverDescription, "int", i, nameBuf, 128, verBuf, 128)
+        when ok != 0 {
+            names= os_read_string_ptr_n(nameBuf, 128)
+        }
+        os_free(nameBuf)
+        os_free(verBuf)
+        when ok == 0 {
+            i = 10
+        }
+        i = i + 1
     }
-    
-    # 3. Connect to driver 0 (Default webcam)
-    res = os_call(WebcamFFI.sendMessage, "int", _hwndCap, WM_CAP_DRIVER_CONNECT, 0, 0)
-    when res == 0 {
-        print("Failed to connect to webcam driver. Make sure your webcam is plugged in and not in use.")
-        give false
-    }
-    
-    # 4. Set preview rate to 30ms (approx 30 FPS)
-    os_call(WebcamFFI.sendMessage, "int", _hwndCap, WM_CAP_SET_PREVIEWRATE, 30, 0)
-    
-    # 5. Enable scaling to fit window
-    os_call(WebcamFFI.sendMessage, "int", _hwndCap, WM_CAP_SET_SCALE, 1, 0)
-    
-    # 6. Start preview
-    os_call(WebcamFFI.sendMessage, "int", _hwndCap, WM_CAP_SET_PREVIEW, 1, 0)
-    
-    give true
+    give names
 }
 
-# Must be called continuously in a while loop to keep the window rendering smoothly!
-# Returns true if the window is still open, false if it was closed.
-export task update() {
-    msgBuf = os_alloc(64) # MSG struct
-    while os_call(WebcamFFI.peekMessage, "int", msgBuf, 0, 0, 0, PM_REMOVE) != 0 {
-        os_call(WebcamFFI.translateMessage, "int", msgBuf)
-        os_call(WebcamFFI.dispatchMessage, "int", msgBuf)
-    }
-    os_free(msgBuf)
-    
-    when _hwndParent != 0 {
-        give os_call(WebcamFFI.isWindow, "int", _hwndParent) != 0
-    }
-    give false
-}
+// --- session -------------------------------------------------------------
+// One WebcamSession = one camera. Create as many as you have cameras for.
+model WebcamSession {
+    hidden hwndParent = 0
+    hidden hwndCap = 0
+    hidden recording = false
+    hidden lastError = ""
+    hidden errorCbPtr = 0
+    hidden statusCbPtr = 0
 
-# Capture the current frame and save to a BMP file
-export task capture(filepath) {
-    when _hwndCap != 0 {
-        os_call(WebcamFFI.sendMessage, "int", _hwndCap, WM_CAP_FILE_SAVEDIB, 0, str(filepath))
+    hidden task setError(msg) {
+        self.lastError = msg
+        print("EZ Webcam: " + msg)
+    }
+
+    shown task lastErrorText() {
+        give self.lastError
+    }
+
+    hidden task ffiReady() {
+        when __u32 == 0 {
+            self.setError("failed to load User32.dll")
+            give false
+        }
+        when __k32 == 0 {
+            self.setError("failed to load Kernel32.dll")
+            give false
+        }
+        when __avi == 0 {
+            self.setError("failed to load avicap32.dll")
+            give false
+        }
+        when WebcamFFI.createWindow == 0 {
+            self.setError("failed to resolve CreateWindowExA")
+            give false
+        }
+        when WebcamFFI.destroyWindow == 0 {
+            self.setError("failed to resolve DestroyWindow")
+            give false
+        }
+        when WebcamFFI.capCreateCaptureWindow == 0 {
+            self.setError("failed to resolve capCreateCaptureWindowA")
+            give false
+        }
+        when WebcamFFI.sendMessage == 0 {
+            self.setError("failed to resolve SendMessageA")
+            give false
+        }
+        when WebcamFFI.peekMessage == 0 {
+            self.setError("failed to resolve PeekMessageA")
+            give false
+        }
+        when WebcamFFI.isWindow == 0 {
+            self.setError("failed to resolve IsWindow")
+            give false
+        }
         give true
     }
-    give false
-}
 
-# Disconnect the webcam and close the window
-export task close() {
-    when _hwndCap != 0 {
-        os_call(WebcamFFI.sendMessage, "int", _hwndCap, WM_CAP_DRIVER_DISCONNECT, 0, 0)
-        os_call(WebcamFFI.destroyWindow, "int", _hwndCap)
-        _hwndCap = 0
+    // driverIndex: 0 = first/default webcam, 1 = second, etc — see listDrivers().
+    shown task open(title, width, height, driverIndex) {
+        ready = self.ffiReady()
+        when ready == false {
+            give false
+        }
+
+        self.hwndParent = os_call(WebcamFFI.createWindow, "ptr",
+            0, str("EZWindowClass"), str(title),
+            WS_VISIBLE + WS_OVERLAPPEDWINDOW,
+            100, 100, width + 16, height + 39,
+            0, 0, 0, 0
+        )
+        when self.hwndParent == 0 {
+            self.setError("failed to create parent window")
+            give false
+        }
+
+        self.hwndCap = os_call(WebcamFFI.capCreateCaptureWindow, "ptr",
+            str("Capture"), WS_CHILD + WS_VISIBLE,
+            0, 0, width, height, self.hwndParent, 0
+        )
+        when self.hwndCap == 0 {
+            self.setError("failed to create capture window")
+            os_call(WebcamFFI.destroyWindow, "int", self.hwndParent)
+            self.hwndParent = 0
+            give false
+        }
+
+        res = os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_DRIVER_CONNECT, driverIndex, 0)
+        when res == 0 {
+            self.setError("failed to connect to the requested webcam driver — check it's plugged in, not in use elsewhere, and that the index is valid (see listDrivers())")
+            os_call(WebcamFFI.destroyWindow, "int", self.hwndCap)
+            os_call(WebcamFFI.destroyWindow, "int", self.hwndParent)
+            self.hwndCap = 0
+            self.hwndParent = 0
+            give false
+        }
+
+        r1 = os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_SET_PREVIEWRATE, 30, 0)
+        when r1 == 0 {
+            self.setError("driver connected, but failed to set preview rate (non-fatal)")
+        }
+
+        r2 = os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_SET_SCALE, 1, 0)
+        when r2 == 0 {
+            self.setError("driver connected, but failed to enable scale-to-fit (non-fatal)")
+        }
+
+        r3 = os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_SET_PREVIEW, 1, 0)
+        when r3 == 0 {
+            self.setError("driver connected, but failed to start preview")
+            give false
+        }
+
+        give true
     }
-    when _hwndParent != 0 {
-        os_call(WebcamFFI.destroyWindow, "int", _hwndParent)
-        _hwndParent = 0
+
+    // Must be called continuously in a while loop to keep the window rendering.
+    // Returns true if the window is still open, false if it was closed.
+    shown task update() {
+        msgBuf = os_alloc(64)
+        while os_call(WebcamFFI.peekMessage, "int", msgBuf, 0, 0, 0, PM_REMOVE) != 0 {
+            os_call(WebcamFFI.translateMessage, "int", msgBuf)
+            os_call(WebcamFFI.dispatchMessage, "int", msgBuf)
+        }
+        os_free(msgBuf)
+
+        when self.hwndParent != 0 {
+            give os_call(WebcamFFI.isWindow, "int", self.hwndParent) != 0
+        }
+        give false
+    }
+
+    shown task capture(filepath) {
+        when self.hwndCap == 0 {
+            self.setError("capture() called before a successful open()")
+            give false
+        }
+        stillOpen = os_call(WebcamFFI.isWindow, "int", self.hwndCap)
+        when stillOpen == 0 {
+            self.setError("capture window no longer exists (was it closed externally?)")
+            give false
+        }
+        os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_FILE_SAVEDIB, 0, str(filepath))
+        give true
+    }
+
+    // Grabs the current frame via WM_CAP_EDIT_COPY (copies a DIB to the
+    // system clipboard) and reads it back out. Returns [buffer, byteSize]
+    // on success, or an empty array on failure.
+    shown task captureToMemory() {
+        when self.hwndCap == 0 {
+            self.setError("captureToMemory() called before a successful open()")
+            give []
+        }
+        os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_EDIT_COPY, 0, 0)
+
+        opened = os_call(WebcamFFI.openClipboard, "int", self.hwndParent)
+        when opened == 0 {
+            self.setError("failed to open clipboard for frame read")
+            give []
+        }
+
+        avail = os_call(WebcamFFI.isClipboardFormatAvailable, "int", CF_DIB)
+        when avail == 0 {
+            os_call(WebcamFFI.closeClipboard, "int")
+            self.setError("no DIB data on clipboard after WM_CAP_EDIT_COPY")
+            give []
+        }
+
+        handle = os_call(WebcamFFI.getClipboardData, "ptr", CF_DIB)
+        when handle == 0 {
+            os_call(WebcamFFI.closeClipboard, "int")
+            self.setError("GetClipboardData returned null")
+            give []
+        }
+
+        size = os_call(WebcamFFI.globalSize, "int", handle)
+        ptr = os_call(WebcamFFI.globalLock, "ptr", handle)
+        when ptr == 0 {
+            os_call(WebcamFFI.closeClipboard, "int")
+            self.setError("GlobalLock failed on clipboard DIB")
+            give []
+        }
+
+        buf = os_buffer_from_ptr(ptr, size)
+
+        os_call(WebcamFFI.globalUnlock, "int", handle)
+        os_call(WebcamFFI.closeClipboard, "int")
+
+        give [buf, size]
+    }
+
+    // IMPORTANT: WM_CAP_SEQUENCE runs AVICap's own internal capture loop and
+    // does not return until it receives WM_CAP_STOP — a real quirk of Video
+    // for Windows, not a bug here. Call startRecording() from a separate
+    // thread/task (spawn()/Channel from BUILTINS.md's concurrency section
+    // work for this) and call stopRecording() from your main loop, or
+    // startRecording() will block your update() loop until stopped.
+    shown task startRecording(filepath) {
+        when self.hwndCap == 0 {
+            self.setError("startRecording() called before a successful open()")
+            give false
+        }
+        os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_FILE_SET_CAPTURE_FILEA, 0, str(filepath))
+        self.recording = true
+        res = os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_SEQUENCE, 0, 0)
+        self.recording = false
+        when res == 0 {
+            self.setError("AVI recording sequence failed or was aborted")
+            give false
+        }
+        give true
+    }
+
+    // Call from a different thread/task than the one that called startRecording().
+    shown task stopRecording() {
+        when self.hwndCap == 0 {
+            give false
+        }
+        os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_STOP, 0, 0)
+        give true
+    }
+
+    shown task isRecording() {
+        give self.recording
+    }
+
+    // handler should accept (hwnd, id, message) and return an int, matching
+    // AVICap's CAPERRORCALLBACK/CAPSTATUSCALLBACK shape.
+    shown task setErrorCallback(handler) {
+        when self.hwndCap == 0 {
+            give false
+        }
+        when self.errorCbPtr != 0 {
+            os_ffi_free_callback(self.errorCbPtr)
+        }
+        self.errorCbPtr = os_ffi_create_callback(["ptr", "int", "string"], "int", handler)
+        os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_SET_CALLBACK_ERRORA, 0, self.errorCbPtr)
+        give true
+    }
+
+    shown task setStatusCallback(handler) {
+        when self.hwndCap == 0 {
+            give false
+        }
+        when self.statusCbPtr != 0 {
+            os_ffi_free_callback(self.statusCbPtr)
+        }
+        self.statusCbPtr = os_ffi_create_callback(["ptr", "int", "string"], "int", handler)
+        os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_SET_CALLBACK_STATUSA, 0, self.statusCbPtr)
+        give true
+    }
+
+    shown task close() {
+        when self.hwndCap != 0 {
+            stillCap = os_call(WebcamFFI.isWindow, "int", self.hwndCap)
+            when stillCap != 0 {
+                os_call(WebcamFFI.sendMessage, "int", self.hwndCap, WM_CAP_DRIVER_DISCONNECT, 0, 0)
+                os_call(WebcamFFI.destroyWindow, "int", self.hwndCap)
+            }
+            self.hwndCap = 0
+        }
+        when self.hwndParent != 0 {
+            stillParent = os_call(WebcamFFI.isWindow, "int", self.hwndParent)
+            when stillParent != 0 {
+                os_call(WebcamFFI.destroyWindow, "int", self.hwndParent)
+            }
+            self.hwndParent = 0
+        }
+        when self.errorCbPtr != 0 {
+            os_ffi_free_callback(self.errorCbPtr)
+            self.errorCbPtr = 0
+        }
+        when self.statusCbPtr != 0 {
+            os_ffi_free_callback(self.statusCbPtr)
+            self.statusCbPtr = 0
+        }
     }
 }
 

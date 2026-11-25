@@ -1,0 +1,230 @@
+// ============================================================================
+// uuid / src/util.ez — Formatting, Parsing, and Validation Utilities
+// ============================================================================
+
+_utilHexChars = "0123456789abcdef"
+_utilNilUuid = "00000000-0000-0000-0000-000000000000"
+_utilMaxUuid = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+_utilUuidPattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+
+task _utilBytesToHex(bytes) {
+    when typeOf(bytes) == "nil" { give "" }
+    res = ""
+    l = len(bytes)
+    repeat i = 0 to l - 1 {
+        b = bytes[i] & 255
+        hi = (b >> 4) & 15
+        lo = b & 15
+        res = res + substr(_utilHexChars, hi, 1) + substr(_utilHexChars, lo, 1)
+    }
+    give res
+}
+
+task _utilFormatBytes(bytes) {
+    when typeOf(bytes) != "array" or len(bytes) != 16 {
+        throw "formatBytes expects 16-byte array"
+    }
+    h = _utilBytesToHex(bytes)
+    give substr(h, 0, 8) + "-" + substr(h, 8, 4) + "-" + substr(h, 12, 4) + "-" + substr(h, 16, 4) + "-" + substr(h, 20, 12)
+}
+
+task _utilClean(strVal) {
+    when typeOf(strVal) != "string" { give "" }
+    s = trim(strVal)
+    when startsWith(lower(s), "urn:uuid:") {
+        s = substr(s, 9, len(s) - 9)
+    }
+    when startsWith(s, "{") and endsWith(s, "}") {
+        s = substr(s, 1, len(s) - 2)
+    }
+    give lower(trim(s))
+}
+
+task _utilIsValid(strVal) {
+    when strVal == nil { give false }
+    when typeOf(strVal) == "string" {
+        cleaned = _utilClean(strVal)
+        when len(cleaned) != 36 { give false }
+        give re_test(cleaned, _utilUuidPattern)
+    }
+    when typeOf(strVal) == "array" and len(strVal) == 16 {
+        give true
+    }
+    when typeOf(strVal) == "instance" {
+        try {
+            when hasattr(strVal, "_str") {
+                give _utilIsValid(strVal._str)
+            }
+        } catch e {}
+        try {
+            when hasattr(strVal, "toString") {
+                give _utilIsValid(strVal.toString())
+            }
+        } catch e {}
+    }
+    give false
+}
+
+task _utilParse(strVal) {
+    when typeOf(strVal) != "string" {
+        when typeOf(strVal) == "instance" {
+            try {
+                when hasattr(strVal, "_bytes") and len(strVal._bytes) == 16 {
+                    give strVal._bytes
+                }
+            } catch e {}
+            try {
+                when hasattr(strVal, "toBytes") {
+                    b = strVal.toBytes()
+                    when typeOf(b) == "array" and len(b) == 16 { give b }
+                }
+            } catch e {}
+            try {
+                when hasattr(strVal, "_str") {
+                    give _utilParse(strVal._str)
+                }
+            } catch e {}
+            try {
+                when hasattr(strVal, "toString") {
+                    give _utilParse(strVal.toString())
+                }
+            } catch e {}
+        }
+        throw "parse expects string, got: " + typeOf(strVal)
+    }
+    cleaned = _utilClean(strVal)
+    when not re_test(cleaned, _utilUuidPattern) {
+        throw "Invalid UUID format: '" + strVal + "'"
+    }
+    hexOnly = replace(cleaned, "-", "")
+    give hex_to_bytes(hexOnly)
+}
+
+task _utilToBytes(val) {
+    when val == nil { give [] }
+    when typeOf(val) == "array" and len(val) == 16 { give val }
+    when typeOf(val) == "string" { give _utilParse(val) }
+    when typeOf(val) == "instance" {
+        try {
+            when hasattr(val, "_bytes") and len(val._bytes) == 16 { give val._bytes }
+        } catch e {}
+        try {
+            when hasattr(val, "toBytes") {
+                b = val.toBytes()
+                when typeOf(b) == "array" and len(b) == 16 { give b }
+            }
+        } catch e {}
+        try {
+            when hasattr(val, "_str") { give _utilParse(val._str) }
+        } catch e {}
+        try {
+            when hasattr(val, "toString") { give _utilParse(val.toString()) }
+        } catch e {}
+    }
+    throw "Cannot convert to UUID bytes: " + str(val)
+}
+
+task _utilToString(val) {
+    when val == nil { give "" }
+    when typeOf(val) == "string" { give _utilClean(val) }
+    when typeOf(val) == "array" and len(val) == 16 { give _utilFormatBytes(val) }
+    when typeOf(val) == "instance" {
+        try {
+            when hasattr(val, "_str") { give _utilClean(val._str) }
+        } catch e {}
+        try {
+            when hasattr(val, "toString") { give _utilClean(val.toString()) }
+        } catch e {}
+    }
+    give str(val)
+}
+
+task _utilGetVersion(uuidVal) {
+    try {
+        bytes = _utilToBytes(uuidVal)
+        give (bytes[6] >> 4) & 15
+    } catch e {
+        give nil
+    }
+}
+
+task _utilGetVariant(uuidVal) {
+    try {
+        bytes = _utilToBytes(uuidVal)
+        b = bytes[8] & 255
+        when (b & 0x80) == 0 {
+            give "NCS"
+        }
+        when (b & 0xC0) == 0x80 {
+            give "RFC4122"
+        }
+        when (b & 0xE0) == 0xC0 {
+            give "Microsoft"
+        }
+        give "Future"
+    } catch e {
+        give nil
+    }
+}
+
+task _utilCompare(a, b) {
+    strA = lower(_utilToString(a))
+    strB = lower(_utilToString(b))
+    when strA < strB { give -1 }
+    when strA > strB { give 1 }
+    give 0
+}
+
+task _utilEqual(a, b) {
+    give _utilCompare(a, b) == 0
+}
+
+export model UuidUtil {
+    static HEX_CHARS = "0123456789abcdef"
+    static NIL = "00000000-0000-0000-0000-000000000000"
+    static MAX = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+    static task bytesToHex(bytes) {
+        give _utilBytesToHex(bytes)
+    }
+
+    static task formatBytes(bytes) {
+        give _utilFormatBytes(bytes)
+    }
+
+    static task clean(strVal) {
+        give _utilClean(strVal)
+    }
+
+    static task isValid(strVal) {
+        give _utilIsValid(strVal)
+    }
+
+    static task parse(strVal) {
+        give _utilParse(strVal)
+    }
+
+    static task toBytes(val) {
+        give _utilToBytes(val)
+    }
+
+    static task toString(val) {
+        give _utilToString(val)
+    }
+
+    static task getVersion(uuidVal) {
+        give _utilGetVersion(uuidVal)
+    }
+
+    static task getVariant(uuidVal) {
+        give _utilGetVariant(uuidVal)
+    }
+
+    static task compare(a, b) {
+        give _utilCompare(a, b)
+    }
+
+    static task equal(a, b) {
+        give _utilEqual(a, b)
+    }
+}

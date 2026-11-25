@@ -300,11 +300,22 @@ task mergeMaps(base, overrides) {
 }
 
 // A group id (or userId) can be passed either bare (80) or as a list
-// ([80, 12]) -- anything that supports len() is treated as a list, anything
-// that doesn't (a plain number or string) is wrapped into a single-item one.
+// ([80, 12]) -- anything that's actually a list is passed through, anything
+// else (a plain number, or a string like "80") is wrapped into a
+// single-item list.
+//
+// This used to duck-type on len() succeeding, but strings support len() too
+// -- so addGroup("80") silently passed the string straight through instead
+// of wrapping it, and applyGroupCommand()'s `get gid in ids` then iterated
+// its characters, building commands like [[4,"8"],[4,"0"]] instead of
+// [[4,80]]. See the + [] probe below for the actual type test used now.
+// Concatenating with an empty list (x + []) is the probe: it succeeds for
+// any list, including an empty one, and fails (type mismatch) for a bare
+// number or string -- unlike an [0] index probe, which would misfire on a
+// legitimately empty list the same way it fails on a scalar.
 task normalizeIdList(x) {
     try {
-        n = len(x)
+        _unused = x + []
         give x
     }
     catch (Exception e) {
@@ -321,6 +332,38 @@ task nextRpcId() {
     give _odooxRpcId
 }
 
+// Methods that are safe to blindly re-send: they don't mutate anything on
+// the Odoo side, so replaying one after a failed/ambiguous first attempt
+// can't produce a duplicate record or a double-applied change the way
+// replaying create/write/unlink/copy could.
+ODOOX_SAFE_METHODS = ["read", "search", "search_read", "search_count", "fields_get", "name_search", "default_get", "onchange"]
+
+task isSafeMethod(method) {
+    get m in ODOOX_SAFE_METHODS {
+        when m == method { give true }
+    }
+    give false
+}
+
+// Retries used to only catch ServerError, which is raised from rpcUnwrap()
+// *after* Odoo has already answered with a JSON-RPC error body. A genuine
+// transport-layer failure -- connection refused, DNS failure, a timeout, or
+// raiseForStatus() throwing on a raw non-2xx -- happens before rpcUnwrap()
+// ever runs, so it was a different exception type that fell straight
+// through the old catch and was never retried at all, despite being exactly
+// the kind of "infra failure, safe to retry" case withRetries() documents
+// itself as being for.
+//
+// Broadening the catch to Exception fixes that, but blindly replaying any
+// failed call is only actually safe for read-only methods: if a transport
+// failure happens *after* Odoo has committed a create/write/unlink but
+// *before* the response makes it back, the caller has no way to tell "never
+// reached the server" apart from "reached the server, wrote, response got
+// lost" -- and retrying a create() in that second case duplicates the
+// record. So retries are now gated on isSafeMethod(): a mutating call's
+// effective retry count is forced to 0 regardless of what withRetries() was
+// set to, and only read-only calls actually replay on either a ServerError
+// or a raw transport exception.
 task rpcCall(http, url, service, method, args, retries = 0) {
     payload = {
         "jsonrpc": "2.0",
@@ -328,15 +371,18 @@ task rpcCall(http, url, service, method, args, retries = 0) {
         "params": { "service": service, "method": method, "args": args },
         "id": nextRpcId()
     }
+    effectiveRetries = retries
+    when not isSafeMethod(method) { effectiveRetries = 0 }
+
     attempt = 0
-    while attempt <= retries {
+    while attempt <= effectiveRetries {
         try {
             r = http.post(url, { "json": payload }).raiseForStatus()
             give rpcUnwrap(r, service, method)
         }
-        catch (ServerError e) {
+        catch (Exception e) {
             attempt = attempt + 1
-            when attempt > retries { throw e }
+            when attempt > effectiveRetries { throw e }
         }
     }
 }
@@ -479,6 +525,37 @@ export model Session {
         give DeleteQuery(self, modelName)
     }
 
+    // session.search("res.partner", "country_id=233")  -> [id, id, ...]
+    // session.search("res.partner")                     -> every id, up to limit
+    // session.search("res.partner", nil, nil, 500, 100) -> order + limit + offset
+    //
+    // Raw ids-only search, for when you don't need the row data that
+    // .read(...).exec() would also fetch -- e.g. checking existence, or
+    // resolving ids to hand to write()/unlink() yourself. Bounded by
+    // ODOOX_DEFAULT_LIMIT unless an explicit limit is passed.
+    task search(modelName, conditionExpr = nil, context = nil, limit = nil, offset = 0, order = nil) {
+        domain = []
+        when conditionExpr != nil { domain = domainAnd([], 0, parseCondition(conditionExpr))["domain"] }
+        kwargs = { "offset": offset }
+        when limit != nil { kwargs["limit"] = limit }
+        other { kwargs["limit"] = ODOOX_DEFAULT_LIMIT }
+        when order != nil { kwargs["order"] = order }
+        when context != nil { kwargs["context"] = context }
+        give self.callKw(modelName, "search", [domain], kwargs)
+    }
+
+    // session.logout()
+    //
+    // Drops the credentials and uid this session's client was holding, so
+    // they don't keep sitting in memory once you're done with the session.
+    // Any further call through this session (or any other session sharing
+    // the same Odoo() client) will fail with "db, email and pass must all
+    // be set" / an AuthenticationError until login() runs again.
+    task logout() {
+        self.odoo.uid = nil
+        self.odoo.pass = nil
+    }
+
     // session.nameSearch("res.partner", "acme")
     // session.nameSearch("res.partner", "acme", [["active", "=", true]], "ilike", 20)
     // -> [[id, displayName], ...], same shape Odoo's own name_search returns.
@@ -540,6 +617,19 @@ export model Session {
         kwargs = {}
         when context != nil { kwargs["context"] = context }
         give self.callKw(modelName, "search_count", [domain], kwargs)
+    }
+
+    // session.countQuery("res.partner").condition("active=true").OR("country_id=233").exec()
+    //
+    // count() above only takes a single condition string -- there was no
+    // chainable equivalent to ReadQuery, so counting against a compound
+    // domain meant either building the domain by hand or falling back to
+    // .read(...).exec() and taking len(), which pulls every matching row
+    // over the wire just to throw the data away. This builds the same
+    // domain machinery ReadQuery uses but calls search_count instead of
+    // search_read, so it never fetches row data at all.
+    task countQuery(modelName) {
+        give CountQuery(self, modelName)
     }
 
     // session.inspect("res.partner") -> { fieldName: { type, string, required, ... } }
@@ -611,7 +701,55 @@ export model Session {
     }
 }
 
+// ── CountQuery — chainable search_count builder ─────────────────────────────
+
+export model CountQuery {
+
+    init(session, modelName) {
+        self.session = session
+        self.modelName = modelName
+        self.domain = []
+        self.domainCount = 0
+        self.queryContext = {}
+    }
+
+    task condition(expr) {
+        result = domainAnd(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
+        give self
+    }
+
+    task OR(expr) {
+        result = domainOr(self.domain, self.domainCount, parseCondition(expr))
+        self.domain = result["domain"]
+        self.domainCount = result["count"]
+        give self
+    }
+
+    task withContext(ctx) {
+        self.queryContext = mergeMaps(self.queryContext, ctx)
+        give self
+    }
+
+    task includeArchived() {
+        give self.withContext({ "active_test": false })
+    }
+
+    task exec() {
+        kwargs = {}
+        when len(keys(self.queryContext)) > 0 { kwargs["context"] = self.queryContext }
+        give self.session.callKw(self.modelName, "search_count", [self.domain], kwargs)
+    }
+}
+
 // ── ReadQuery — chainable search_read builder ───────────────────────────────
+
+// Applied whenever a query has no explicit .limit() and hasn't opted out
+// with .noLimit() -- previously exec() sent no limit key at all unless the
+// caller remembered to set one, so a plain .read("big.table").exec() would
+// happily ask Odoo for every matching row.
+ODOOX_DEFAULT_LIMIT = 1000
 
 export model ReadQuery {
 
@@ -622,6 +760,7 @@ export model ReadQuery {
         self.domain = []
         self.domainCount = 0
         self.limitCount = nil
+        self.unbounded = false
         self.offsetCount = 0
         self.orderStr = nil
         self.queryContext = {}
@@ -643,6 +782,14 @@ export model ReadQuery {
 
     task limit(n) {
         self.limitCount = n
+        give self
+    }
+
+    // Explicitly opts out of ODOOX_DEFAULT_LIMIT, for the rare case where an
+    // unbounded search_read is actually intended.
+    //   session.read("res.partner").condition("active=true").noLimit().exec()
+    task noLimit() {
+        self.unbounded = true
         give self
     }
 
@@ -673,6 +820,7 @@ export model ReadQuery {
         kwargs = { "offset": self.offsetCount }
         when self.fields != nil { kwargs["fields"] = self.fields }
         when self.limitCount != nil { kwargs["limit"] = self.limitCount }
+        other when not self.unbounded { kwargs["limit"] = ODOOX_DEFAULT_LIMIT }
         when self.orderStr != nil { kwargs["order"] = self.orderStr }
         when len(keys(self.queryContext)) > 0 { kwargs["context"] = self.queryContext }
         give self.session.callKw(self.modelName, "search_read", [self.domain], kwargs)
@@ -683,6 +831,26 @@ export model ReadQuery {
         rows = self.exec()
         when len(rows) == 0 { give nil }
         give rows[0]
+    }
+
+    // Fetches every matching row by paging through search_read in batches,
+    // rather than relying on one big limit-less call. Mutates and restores
+    // nothing on self beyond offset/limit, which exec() already treats as
+    // freely reassignable between calls.
+    //   allActive = session.read("res.partner").condition("active=true").all()
+    //   allActive = session.read("res.partner").all(200)   // custom batch size
+    task all(batchSize = 500) {
+        self.unbounded = true
+        results = []
+        offset = self.offsetCount
+        while true {
+            self.offsetCount = offset
+            self.limitCount = batchSize
+            batch = self.exec()
+            results = results + batch
+            when len(batch) < batchSize { give results }
+            offset = offset + batchSize
+        }
     }
 }
 

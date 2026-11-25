@@ -1,0 +1,82 @@
+# ============================================================================
+# lib/sandbox/src/sandbox.ez -- Sandbox Controller Implementation
+# ============================================================================
+
+use "runtime" as rt
+use "guard.ez"
+
+export model Sandbox {
+    init(options = {}) {
+        self.allowFS = false
+        self.allowNet = false
+        self.allowProcess = false
+        self.allowFFI = false
+        self.maxRecursionDepth = 50
+        self.maxInstructions = 100000
+        self.injectedGlobals = {}
+
+        when has_key(options, "allowFS") { self.allowFS = options["allowFS"] }
+        when has_key(options, "allowNet") { self.allowNet = options["allowNet"] }
+        when has_key(options, "allowProcess") { self.allowProcess = options["allowProcess"] }
+        when has_key(options, "allowFFI") { self.allowFFI = options["allowFFI"] }
+        when has_key(options, "maxRecursionDepth") { self.maxRecursionDepth = options["maxRecursionDepth"] }
+        when has_key(options, "maxInstructions") { self.maxInstructions = options["maxInstructions"] }
+    }
+
+    task inject(name, val) {
+        self.injectedGlobals[name] = val
+        give self
+    }
+
+    task injectAll(dict) {
+        get k in keys(dict) {
+            self.injectedGlobals[k] = dict[k]
+        }
+        give self
+    }
+
+    task eval(code) {
+        prevDepth = rt.vm.getMaxRecursionDepth()
+        prevMaxInst = rt.perf.getMaxInstructions()
+
+        blockedList = getBlockedBuiltins({
+            "allowFS": self.allowFS,
+            "allowNet": self.allowNet,
+            "allowProcess": self.allowProcess,
+            "allowFFI": self.allowFFI
+        })
+
+        preamble = ""
+        get b in blockedList {
+            preamble = preamble + b + " = |...args| { throw Exception(\"SecurityError: '" + b + "' is disabled in this sandbox\"); }; "
+        }
+
+        get injKey in keys(self.injectedGlobals) {
+            val = self.injectedGlobals[injKey]
+            t = type(val)
+            when t == "string" {
+                preamble = preamble + injKey + " = \"" + val + "\"; "
+            }
+            when t == "int" or t == "float" or t == "bool" {
+                preamble = preamble + injKey + " = " + str(val) + "; "
+            }
+        }
+
+        wrappedScript = preamble + "\n" + code
+
+        currDepth = rt.vm.currentDepth()
+        rt.vm.setMaxRecursionDepth(currDepth + self.maxRecursionDepth)
+        rt.perf.setMaxInstructions(self.maxInstructions)
+
+        try {
+            give eval(wrappedScript)
+        } finally {
+            rt.perf.setMaxInstructions(prevMaxInst)
+            rt.vm.setMaxRecursionDepth(prevDepth)
+        }
+    }
+}
+
+export task create(options = {}) {
+    give Sandbox(options)
+}

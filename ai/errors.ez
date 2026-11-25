@@ -1,0 +1,159 @@
+// ============================================================================
+// ai/errors.ez — typed exceptions
+//
+// A provider failure used to arrive as a printed "[ai] ..." line and a nil
+// return, so a caller had to check for nil and had no way to tell "your key
+// is wrong" from "you're rate limited" from "the service is down" without
+// re-parsing that printed line. These give each of those a distinct type,
+// the way odoox's errors.ez does for Odoo's JSON-RPC failures.
+//
+//   try { bot.ask(prompt) }
+//   catch (AuthenticationError e) { out "bad key for " + e.provider + ": " + e.message }
+//   catch (RateLimitError e)      { out "slow down: " + e.message }
+//   catch (AiError e)             { out "some other " + e.provider + " failure: " + e.message }
+//
+// One thing is simpler here than in odoox: every provider these clients talk
+// to is a real REST API over HTTPS, so httpx already hands back a genuine
+// status code -- 401, 429, 5xx -- rather than everything arriving as a 200
+// with the real outcome buried in a JSON-RPC error object the way Odoo does
+// it. So classification below goes by status code, not by sniffing an
+// exception-class string out of the body.
+//
+// Each subclass calls super(message, provider) so the built-in Exception
+// base still records self.message the same way a plain `throw
+// Exception(...)` would -- bypassing that leaves the base half-initialised,
+// same reasoning as OdooxError in the odoox package.
+// ============================================================================
+
+export model AiError extends Exception {
+    init(message, provider) {
+        super(message)
+        self.message = message
+        self.provider = provider
+    }
+
+    task toString() { give "AiError(" + self.provider + "): " + self.message }
+}
+
+// The request never got a response at all -- httpx couldn't connect, TLS
+// failed, the request timed out. Distinct from everything below, which all
+// got a response and are complaining about its content.
+export model TransportError extends AiError {
+    init(message, provider) {
+        super(message, provider)
+    }
+
+    task toString() { give "TransportError(" + self.provider + "): " + self.message }
+}
+
+// 401 or 403 -- the key is missing, wrong, or revoked.
+export model AuthenticationError extends AiError {
+    init(message, provider, status) {
+        super(message, provider)
+        self.status = status
+    }
+
+    task toString() { give "AuthenticationError(" + self.provider + "): " + self.message }
+}
+
+// 429 -- over the account's rate or quota limit. Worth catching separately
+// from a generic ApiError since this one is worth retrying after a delay,
+// not immediately, and not the same as the request itself being wrong.
+export model RateLimitError extends AiError {
+    init(message, provider, status) {
+        super(message, provider)
+        self.status = status
+    }
+
+    task toString() { give "RateLimitError(" + self.provider + "): " + self.message }
+}
+
+// 400, 404 or 422 -- the request itself was rejected: a bad model name, a
+// malformed message, a missing required field. Not fixed by retrying.
+export model InvalidRequestError extends AiError {
+    init(message, provider, status) {
+        super(message, provider)
+        self.status = status
+    }
+
+    task toString() { give "InvalidRequestError(" + self.provider + "): " + self.message }
+}
+
+// 5xx (or Anthropic's 529 "overloaded") -- the provider's own infrastructure
+// failing, not the caller's fault the way InvalidRequestError is. Worth
+// retrying, unlike a 4xx.
+export model ServerError extends AiError {
+    init(message, provider, status) {
+        super(message, provider)
+        self.status = status
+    }
+
+    task toString() { give "ServerError(" + self.provider + "): " + self.message }
+}
+
+// Catch-all for a non-2xx response that didn't match a case above -- still
+// carries the real status code so a caller isn't stuck guessing.
+export model ApiError extends AiError {
+    init(message, provider, status) {
+        super(message, provider)
+        self.status = status
+    }
+
+    task toString() { give "ApiError(" + self.provider + ", " + str(self.status) + "): " + self.message }
+}
+
+// The response came back 2xx but wasn't usable: the body wasn't valid JSON,
+// or it parsed but didn't have the shape this provider promises -- a changed
+// API, a proxy rewriting the body, a truncated response.
+export model ResponseParseError extends AiError {
+    init(message, provider) {
+        super(message, provider)
+    }
+
+    task toString() { give "ResponseParseError(" + self.provider + "): " + self.message }
+}
+
+// ── classification ──────────────────────────────────────────────────────
+
+// Call when response.ok is false. Throws the most specific error the status
+// code supports; every branch carries the real status and the provider's
+// own error message when one was present in the body.
+export task raiseFromResponse(response, providerName) {
+    detail = errorDetail(response)
+    status = response.status
+
+    when status == 401 or status == 403 {
+        throw AuthenticationError(detail, providerName, status)
+    }
+    when status == 429 {
+        throw RateLimitError(detail, providerName, status)
+    }
+    when status == 400 or status == 404 or status == 422 {
+        throw InvalidRequestError(detail, providerName, status)
+    }
+    when status >= 500 {
+        throw ServerError(detail, providerName, status)
+    }
+    throw ApiError(detail, providerName, status)
+}
+
+// The provider's own error message when the body parsed and had one,
+// otherwise the start of the raw body -- most often an HTML error page from
+// a proxy, which is much easier to see than "invalid JSON".
+task errorDetail(response) {
+    data = response.jsonOr(nil)
+    when data == nil { give preview(response.body) }
+    when has_key(data, "error") {
+        err = data["error"]
+        when type(err) == "dictionary" and has_key(err, "message") { give str(err["message"]) }
+        give str(err)
+    }
+    give preview(response.body)
+}
+
+task preview(body) {
+    text = trim(str(body))
+    when text == "" { give "(empty body)" }
+    when len(text) <= 200 { give text }
+    give substr(text, 0, 200) + "…"
+}

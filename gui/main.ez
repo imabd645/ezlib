@@ -23,6 +23,25 @@ guiColors = {
 # Widget — Base class for all GUI elements
 # ============================================================================
 
+export task alert(text1,text2) {
+    user32 = os_load_lib("user32.dll")
+    MessageBoxA = os_get_func(user32, "MessageBoxA")
+    titlePtr = os_alloc(256)
+    textPtr = os_alloc(256)
+    os_write_string(titlePtr, 0, str(text1))
+    os_write_string(textPtr, 0, str(text2))
+    result = os_call(MessageBoxA, "int", 0, textPtr, titlePtr, 0)
+    os_free(titlePtr)
+    os_free(textPtr)
+}
+
+export task openFileDialog(title, filter) { give gui_open_file_dialog(title, filter) }
+export task saveFileDialog(title, filter) { give gui_save_file_dialog(title, filter) }
+export task chooseColor() { give gui_choose_color() }
+export task getClipboard() { give gui_clipboard_get() }
+export task setClipboard(text) { give gui_clipboard_set(text) }
+
+
 export model Widget {
     init() {}
 
@@ -94,6 +113,12 @@ export model Widget {
         gui_set_callback(self.handle, cb)
         give self
     }
+
+    # Mouse events
+    task onMouseMove(cb) { self.on("hover", cb); give self.on("mousemove", cb) }
+    task onMouseDown(cb) { give self.on("mousedown", cb) }
+    task onMouseUp(cb)   { give self.on("mouseup", cb) }
+    task onMouseLeave(cb){ give self.on("mouseleave", cb) }
 
     task pos(x, y, w, h) {
         gui_set_pos(self.handle, x, y, w, h)
@@ -405,9 +430,269 @@ export model ContextMenu {
 # ContainerWidget — Shared factory methods (eliminates Window/Panel duplication)
 # ============================================================================
 
+# ============================================================================
+# Canvas - For Custom Drawing
+# ============================================================================
+
+export model Canvas extends Widget {
+    init(h) { self.setup(h) }
+    
+    task beginDraw() { gui_begin_draw(self.handle); give self }
+    task endDraw() { gui_end_draw(self.handle); give self }
+    
+    task clear(r, g, b) { gui_clear(self.handle, r, g, b); give self }
+    
+    task drawRect(x, y, w, h, cName) {
+        rgb = guiColors[cName]
+        when not rgb { rgb = [0, 0, 0] }
+        gui_draw_rect(self.handle, x, y, w, h, rgb[0], rgb[1], rgb[2])
+        give self
+    }
+    
+    task drawCircle(x, y, radius, cName) {
+        rgb = guiColors[cName]
+        when not rgb { rgb = [0, 0, 0] }
+        gui_draw_circle(self.handle, x, y, radius, rgb[0], rgb[1], rgb[2])
+        give self
+    }
+    
+    task drawText(text, x, y, size, cName) {
+        rgb = guiColors[cName]
+        when not rgb { rgb = [0, 0, 0] }
+        gui_draw_text(self.handle, text, x, y, size, rgb[0], rgb[1], rgb[2])
+        give self
+    }
+}
+
+export model VBox {
+    init(win, p) {
+        self.win = win
+        self.p   = p
+        self.y   = p
+    }
+
+    task currentY() { give self.y }
+
+    task canvas(w, h) {
+        c      = self.win.canvas(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give c
+    }
+
+    task label(t, w, h) {
+        lbl    = self.win.label(t, self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give lbl
+    }
+    task button(t, w, h, cb) {
+        btn    = self.win.button(t, self.p, self.y, w, h, cb)
+        self.y = self.y + h + self.p
+        give btn
+    }
+    task input(w, h) {
+        inp    = self.win.input(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give inp
+    }
+    task textarea(w, h) {
+        ta     = self.win.textarea(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give ta
+    }
+    task dropdown(w, h) {
+        realH  = h
+        when h < 100 { realH = 150 }
+        drp    = self.win.dropdown(self.p, self.y, w, realH)
+        self.y = self.y + h + self.p
+        give drp
+    }
+    task checkbox(t, w, h) {
+        c      = self.win.checkbox(t, self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give c
+    }
+    task radio(t, w, h, groupStart) {
+        when not groupStart { groupStart = 0 }
+        r      = self.win.radio(t, self.p, self.y, w, h, groupStart)
+        self.y = self.y + h + self.p
+        give r
+    }
+    task slider(w, h, minV, maxV) {
+        s      = self.win.slider(self.p, self.y, w, h, minV, maxV)
+        self.y = self.y + h + self.p
+        give s
+    }
+    task progressBar(w, h) {
+        pb     = self.win.progressBar(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give pb
+    }
+    task listView(w, h) {
+        lv     = self.win.listView(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give lv
+    }
+    task treeView(w, h) {
+        tv     = self.win.treeView(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give tv
+    }
+    task datePicker(w, h) {
+        dp     = self.win.datePicker(self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give dp
+    }
+    task spinner(w, h, minV, maxV) {
+        sp     = self.win.spinner(self.p, self.y, w, h, minV, maxV)
+        self.y = self.y + h + self.p
+        give sp
+    }
+    task image(path, w, h) {
+        img    = self.win.image(path, self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give img
+    }
+    task groupbox(t, w, h) {
+        gb     = self.win.groupbox(t, self.p, self.y, w, h)
+        self.y = self.y + h + self.p
+        give gb
+    }
+    task separator(w) {
+        sep    = self.win.separator(self.p, self.y, w, 4)
+        self.y = self.y + 4 + self.p
+        give sep
+    }
+    task addSpace(h) {
+        self.y = self.y + h
+    }
+}
+
+# ============================================================================
+# HBox — Horizontal stack layout manager
+# ============================================================================
+
+export model HBox {
+    init(win, p) {
+        self.win = win
+        self.p   = p
+        self.x   = p
+    }
+
+    task currentX() { give self.x }
+
+    task canvas(w, h) {
+        c      = self.win.canvas(self.x, self.p, w, h)
+        self.x = self.x + w + self.p
+        give c
+    }
+
+    task label(t, w, h) {
+        lbl    = self.win.label(t, self.x, self.p, w, h)
+        self.x = self.x + w + self.p
+        give lbl
+    }
+    task button(t, w, h, cb) {
+        btn    = self.win.button(t, self.x, self.p, w, h, cb)
+        self.x = self.x + w + self.p
+        give btn
+    }
+    task input(w, h) {
+        inp    = self.win.input(self.x, self.p, w, h)
+        self.x = self.x + w + self.p
+        give inp
+    }
+    task dropdown(w, h) {
+        drp    = self.win.dropdown(self.x, self.p, w, h)
+        self.x = self.x + w + self.p
+        give drp
+    }
+    task checkbox(t, w, h) {
+        cb     = self.win.checkbox(t, self.x, self.p, w, h)
+        self.x = self.x + w + self.p
+        give cb
+    }
+    task image(path, w, h) {
+        img    = self.win.image(path, self.x, self.p, w, h)
+        self.x = self.x + w + self.p
+        give img
+    }
+    task separator(h) {
+        sep    = self.win.separator(self.x, self.p, 4, h)
+        self.x = self.x + 4 + self.p
+        give sep
+    }
+    task addSpace(w) {
+        self.x = self.x + w
+    }
+}
+
+# ============================================================================
+# Grid — Column-based grid layout manager
+# ============================================================================
+
+export model Grid {
+    init(win, cols, padX, padY) {
+        self.win       = win
+        self.cols      = cols
+        self.padX      = padX
+        self.padY      = padY
+        self.curCol    = 0
+        self.curRow    = 0
+        self.cellW     = 0
+        self.cellH     = 0
+        self.colWidths = nil
+    }
+
+    task setCellSize(w, h) {
+        self.cellW = w
+        self.cellH = h
+        give self
+    }
+
+    task setColWidths(widths) {
+        self.colWidths = widths
+        give self
+    }
+
+    task nextPos() {
+        x = self.padX
+        repeat i = 0 to self.curCol - 1 {
+            cw = self.cellW
+            when self.colWidths {
+                when i < len(self.colWidths) { cw = self.colWidths[i] }
+            }
+            x = x + cw + self.padX
+        }
+        y = self.padY + self.curRow * (self.cellH + self.padY)
+        self.curCol = self.curCol + 1
+        when self.curCol >= self.cols {
+            self.curCol = 0
+            self.curRow = self.curRow + 1
+        }
+        give [x, y]
+    }
+
+    task label(t)       { pos = self.nextPos()  give self.win.label(t, pos[0], pos[1], self.cellW, self.cellH) }
+    task button(t, cb)  { pos = self.nextPos()  give self.win.button(t, pos[0], pos[1], self.cellW, self.cellH, cb) }
+    task input()        { pos = self.nextPos()  give self.win.input(pos[0], pos[1], self.cellW, self.cellH) }
+    task textarea()     { pos = self.nextPos()  give self.win.textarea(pos[0], pos[1], self.cellW, self.cellH) }
+    task checkbox(t)    { pos = self.nextPos()  give self.win.checkbox(t, pos[0], pos[1], self.cellW, self.cellH) }
+    task spinner(mn,mx) { pos = self.nextPos()  give self.win.spinner(pos[0], pos[1], self.cellW, self.cellH, mn, mx) }
+    task image(path)    { pos = self.nextPos()  give self.win.image(path, pos[0], pos[1], self.cellW, self.cellH) }
+    task dropdown()     { pos = self.nextPos()  give self.win.dropdown(pos[0], pos[1], self.cellW, self.cellH) }
+    task skipCell()     { self.nextPos()        give self }
+    task newRow()       { self.curCol = 0       self.curRow = self.curRow + 1  give self }
+}
+
+# ============================================================================
+# Global gui entry point
+
 export model ContainerWidget extends Widget {
     init() {}
 
+    task canvas(x, y, w, h) {
+        give Canvas(gui_create_panel(self.handle, x, y, w, h))
+    }
     task label(text, x, y, w, h) {
         give Label(gui_create_label(self.handle, text, x, y, w, h))
     }
@@ -538,6 +823,7 @@ export model Window extends ContainerWidget {
     task onResize(cb)  { give self.on("resize",  cb) }
     task onKeyPress(cb){ give self.on("keydown", cb) }
     task onKeyUp(cb)   { give self.on("keyup",   cb) }
+    
     task onDrop(cb) {
         gui_accept_drop(self.handle)
         give self.on("drop", cb)
@@ -550,214 +836,4 @@ export model Window extends ContainerWidget {
 # VBox — Vertical stack layout manager
 # ============================================================================
 
-export model VBox {
-    init(win, p) {
-        self.win = win
-        self.p   = p
-        self.y   = p
-    }
-
-    task currentY() { give self.y }
-
-    task label(t, w, h) {
-        lbl    = self.win.label(t, self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give lbl
-    }
-    task button(t, w, h, cb) {
-        btn    = self.win.button(t, self.p, self.y, w, h, cb)
-        self.y = self.y + h + self.p
-        give btn
-    }
-    task input(w, h) {
-        inp    = self.win.input(self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give inp
-    }
-    task textarea(w, h) {
-        ta     = self.win.textarea(self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give ta
-    }
-    task dropdown(w, h) {
-        realH  = h
-        when h < 100 { realH = 150 }
-        drp    = self.win.dropdown(self.p, self.y, w, realH)
-        self.y = self.y + h + self.p
-        give drp
-    }
-    task checkbox(t, w, h) {
-        c      = self.win.checkbox(t, self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give c
-    }
-    task radio(t, w, h, groupStart) {
-        when not groupStart { groupStart = 0 }
-        r      = self.win.radio(t, self.p, self.y, w, h, groupStart)
-        self.y = self.y + h + self.p
-        give r
-    }
-    task slider(w, h, minV, maxV) {
-        s      = self.win.slider(self.p, self.y, w, h, minV, maxV)
-        self.y = self.y + h + self.p
-        give s
-    }
-    task progressBar(w, h) {
-        pb     = self.win.progressBar(self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give pb
-    }
-    task listView(w, h) {
-        lv     = self.win.listView(self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give lv
-    }
-    task treeView(w, h) {
-        tv     = self.win.treeView(self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give tv
-    }
-    task datePicker(w, h) {
-        dp     = self.win.datePicker(self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give dp
-    }
-    task spinner(w, h, minV, maxV) {
-        sp     = self.win.spinner(self.p, self.y, w, h, minV, maxV)
-        self.y = self.y + h + self.p
-        give sp
-    }
-    task image(path, w, h) {
-        img    = self.win.image(path, self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give img
-    }
-    task groupbox(t, w, h) {
-        gb     = self.win.groupbox(t, self.p, self.y, w, h)
-        self.y = self.y + h + self.p
-        give gb
-    }
-    task separator(w) {
-        sep    = self.win.separator(self.p, self.y, w, 4)
-        self.y = self.y + 4 + self.p
-        give sep
-    }
-    task addSpace(h) {
-        self.y = self.y + h
-    }
-}
-
-# ============================================================================
-# HBox — Horizontal stack layout manager
-# ============================================================================
-
-export model HBox {
-    init(win, p) {
-        self.win = win
-        self.p   = p
-        self.x   = p
-    }
-
-    task currentX() { give self.x }
-
-    task label(t, w, h) {
-        lbl    = self.win.label(t, self.x, self.p, w, h)
-        self.x = self.x + w + self.p
-        give lbl
-    }
-    task button(t, w, h, cb) {
-        btn    = self.win.button(t, self.x, self.p, w, h, cb)
-        self.x = self.x + w + self.p
-        give btn
-    }
-    task input(w, h) {
-        inp    = self.win.input(self.x, self.p, w, h)
-        self.x = self.x + w + self.p
-        give inp
-    }
-    task dropdown(w, h) {
-        drp    = self.win.dropdown(self.x, self.p, w, h)
-        self.x = self.x + w + self.p
-        give drp
-    }
-    task checkbox(t, w, h) {
-        cb     = self.win.checkbox(t, self.x, self.p, w, h)
-        self.x = self.x + w + self.p
-        give cb
-    }
-    task image(path, w, h) {
-        img    = self.win.image(path, self.x, self.p, w, h)
-        self.x = self.x + w + self.p
-        give img
-    }
-    task separator(h) {
-        sep    = self.win.separator(self.x, self.p, 4, h)
-        self.x = self.x + 4 + self.p
-        give sep
-    }
-    task addSpace(w) {
-        self.x = self.x + w
-    }
-}
-
-# ============================================================================
-# Grid — Column-based grid layout manager
-# ============================================================================
-
-export model Grid {
-    init(win, cols, padX, padY) {
-        self.win       = win
-        self.cols      = cols
-        self.padX      = padX
-        self.padY      = padY
-        self.curCol    = 0
-        self.curRow    = 0
-        self.cellW     = 0
-        self.cellH     = 0
-        self.colWidths = nil
-    }
-
-    task setCellSize(w, h) {
-        self.cellW = w
-        self.cellH = h
-        give self
-    }
-
-    task setColWidths(widths) {
-        self.colWidths = widths
-        give self
-    }
-
-    task nextPos() {
-        x = self.padX
-        repeat i = 0 to self.curCol - 1 {
-            cw = self.cellW
-            when self.colWidths {
-                when i < len(self.colWidths) { cw = self.colWidths[i] }
-            }
-            x = x + cw + self.padX
-        }
-        y = self.padY + self.curRow * (self.cellH + self.padY)
-        self.curCol = self.curCol + 1
-        when self.curCol >= self.cols {
-            self.curCol = 0
-            self.curRow = self.curRow + 1
-        }
-        give [x, y]
-    }
-
-    task label(t)       { pos = self.nextPos()  give self.win.label(t, pos[0], pos[1], self.cellW, self.cellH) }
-    task button(t, cb)  { pos = self.nextPos()  give self.win.button(t, pos[0], pos[1], self.cellW, self.cellH, cb) }
-    task input()        { pos = self.nextPos()  give self.win.input(pos[0], pos[1], self.cellW, self.cellH) }
-    task textarea()     { pos = self.nextPos()  give self.win.textarea(pos[0], pos[1], self.cellW, self.cellH) }
-    task checkbox(t)    { pos = self.nextPos()  give self.win.checkbox(t, pos[0], pos[1], self.cellW, self.cellH) }
-    task spinner(mn,mx) { pos = self.nextPos()  give self.win.spinner(pos[0], pos[1], self.cellW, self.cellH, mn, mx) }
-    task image(path)    { pos = self.nextPos()  give self.win.image(path, pos[0], pos[1], self.cellW, self.cellH) }
-    task dropdown()     { pos = self.nextPos()  give self.win.dropdown(pos[0], pos[1], self.cellW, self.cellH) }
-    task skipCell()     { self.nextPos()        give self }
-    task newRow()       { self.curCol = 0       self.curRow = self.curRow + 1  give self }
-}
-
-# ============================================================================
-# Global gui entry point
 

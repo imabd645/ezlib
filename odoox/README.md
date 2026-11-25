@@ -57,21 +57,43 @@ itself rejects the credentials (`login` returns `false`), you get
 `AuthenticationError` naming the email and database, so you're not left
 guessing which of url/db/email/pass was wrong.
 
+```ez
+session.logout()
+```
+
+Drops the `uid` and `pass` this session's client was holding, so they
+don't keep sitting in memory once you're done. Any further call through
+this session (or any other session sharing the same `Odoo()` client)
+fails until `login()` runs again.
+
 ### Timeout and retries
 
 ```ez
 client.withTimeout(60000)   # override the default 30s request timeout (ms)
-client.withRetries(3)       # retry up to 3 times on ServerError
+client.withRetries(3)       # retry up to 3 times on infra-layer failures
 ```
 
 Both are chainable and can be set before or after `login()` — they live
 on the `Odoo` client and apply to every call made through any `Session`
-it produces. Retries only kick in for `ServerError` (an infra-layer
-failure — wrong `db` name, Postgres down, unreachable), never for
-`AccessDeniedError`, `ValidationError`, or a plain `RpcError` — those
-mean Odoo answered and your call itself was wrong, so retrying would
-just fail the same way again. Retries happen immediately with no
-backoff delay.
+it produces. Retries happen immediately with no backoff delay.
+
+Retries are only automatic for read-only methods (`read`, `search`,
+`search_read`, `search_count`, `fields_get`, `name_search`, `default_get`,
+`onchange`) — those are safe to blindly replay because they can't leave a
+side effect behind. `create`, `write`, `unlink`, `copy`, and anything
+routed through `session.call(...)` are never retried automatically,
+`withRetries(...)` or not: if a `create` gets a transport failure after
+Odoo has already committed the row but before the response makes it
+back, there's no way to tell that apart from "never reached the server"
+— and blindly replaying it would duplicate the record. Handle retrying a
+mutating call yourself, with your own idempotency check, if you need one.
+
+A retry fires on either a `ServerError` (Odoo answered with an
+infra-layer error — wrong `db` name, Postgres down) or a raw transport
+exception (connection refused, DNS failure, timeout, a raw non-2xx). It
+never fires for `AccessDeniedError`, `ValidationError`, or a plain
+`RpcError` — those mean Odoo answered and your call itself was wrong, so
+retrying would just fail the same way again.
 
 ## Reading
 
@@ -102,12 +124,28 @@ one = session.read("res.partner").condition("email='a@b.com'").first()
 | `.condition(expr)` | AND another condition onto the domain |
 | `.OR(expr)` | OR another condition onto the domain |
 | `.limit(n)` | cap the number of rows |
+| `.noLimit()` | opt out of the default cap below — an intentionally unbounded query |
 | `.offset(n)` | skip the first `n` rows |
 | `.orderBy(spec)` | e.g. `"name asc"` |
 | `.withContext(ctx)` | merge extra context into this query only |
 | `.includeArchived()` | shorthand for `.withContext({ "active_test": false })` |
 | `.exec()` | run the query, returns a list of row maps |
 | `.first()` | run with `limit(1)`, returns the first row map or `nil` |
+| `.all(batchSize=500)` | page through every matching row automatically |
+
+Any `.exec()` without an explicit `.limit(...)` or `.noLimit()` is capped
+at 1000 rows — a query against a big table won't silently try to pull
+every row over the wire just because you forgot a limit. Set it
+explicitly, opt out with `.noLimit()`, or use `.all()` below if you
+actually want everything:
+
+```ez
+allActive = session.read("res.partner").condition("active=true").all()
+allActive = session.read("res.partner").all(200)   # custom batch size, default 500
+```
+
+`.all()` pages through `search_read` in batches rather than making one
+unbounded call, so it doesn't ask Odoo for the entire table in one shot.
 
 ### Conditions
 
@@ -152,6 +190,9 @@ vips = session.read("res.partner")
 This mirrors how Odoo domains actually evaluate (prefix notation, implicit
 AND between leftover terms), rather than an AND-list with OR bolted on.
 
+The same `.condition(...)` / `.OR(...)` chaining is available on
+`ReadQuery`, `WriteQuery`, `DeleteQuery`, and `CountQuery`.
+
 ## Context
 
 Odoo's `context` dict (`lang`, `tz`, `active_test`, `allowed_company_ids`,
@@ -172,9 +213,9 @@ archived = session.read("res.partner")
 archived = session.read("res.partner").includeArchived().condition("id=87429").exec()
 ```
 
-`WriteQuery` also has `.withContext(...)` / `.includeArchived()` — the
-context applies to both the search-for-ids lookup and the write call, so
-a condition can match archived rows too.
+`WriteQuery`, `DeleteQuery`, and `CountQuery` all have `.withContext(...)`
+/ `.includeArchived()` too — the context applies everywhere that query
+touches the network, so a condition can match archived rows too.
 
 ## Writing
 
@@ -209,6 +250,10 @@ session.write("res.partner").value("name", "x").ids([87429, 8129]).exec()
 `.exec()` throws `OdooxError` if called with no `.value(...)` at all, and
 throws if called with neither `.condition(...)` nor `.ids(...)` — a write
 with no target would otherwise silently hit every row.
+
+`write`/`unlink`/`create`/`copy` are never auto-retried on failure, even
+with `client.withRetries(...)` set — see
+[Timeout and retries](#timeout-and-retries).
 
 ## Creating
 
@@ -258,12 +303,51 @@ session.delete("res.partner").ids([87429, 8129]).exec()
 `.ids(...)` — a delete with no target would otherwise silently wipe every
 row.
 
+## Raw search
+
+```ez
+session.search("res.partner", "country_id=233")   # -> [id, id, ...]
+session.search("res.partner")                      # -> every id, up to the default limit
+session.search("res.partner", nil, nil, 500, 100)   # limit, offset
+session.search("res.partner", "active=true", nil, nil, 0, "name asc")   # + order
+```
+
+`session.search(modelName, conditionExpr=nil, context=nil, limit=nil,
+offset=0, order=nil)` — ids only, no row data. Useful when you don't need
+what `.read(...).exec()` would also fetch: checking existence, or
+resolving ids to hand to `write()`/`unlink()` yourself. Bounded by the
+same default limit as `ReadQuery` unless you pass an explicit one.
+
 ## Counting
 
 ```ez
 session.count("res.partner")                # -> total rows
-session.count("res.partner", "active=true") # -> filtered count, any condition expr
+session.count("res.partner", "active=true") # -> filtered count, single condition
 ```
+
+For a compound domain — anything that needs `.condition(...)` chained
+with `.OR(...)` — use `session.countQuery(modelName)` instead, which
+returns a `CountQuery`:
+
+```ez
+session.countQuery("res.partner")
+    .condition("active=true")
+    .OR("country_id=233")
+    .exec()
+```
+
+`CountQuery` chain methods:
+
+| method | does |
+|---|---|
+| `.condition(expr)` | AND a condition onto the domain |
+| `.OR(expr)` | OR a condition onto the domain |
+| `.withContext(ctx)` | context for this count |
+| `.includeArchived()` | shorthand for `.withContext({ "active_test": false })` |
+| `.exec()` | run it — returns the row count |
+
+`CountQuery` calls `search_count` directly — it never fetches row data,
+unlike falling back to `.read(...).exec()` and taking `len()`.
 
 ## Inspecting a model
 
@@ -332,6 +416,9 @@ session.call("res.partner", "action_archive", [[87429]])
 session.call("sale.order", "action_confirm", [[12]], { "context": { "lang": "fr_FR" } })
 ```
 
+Passthrough calls are never auto-retried — see
+[Timeout and retries](#timeout-and-retries).
+
 ## `res.users` group management
 
 `groups_id` is a many2many, so a plain `write()` would replace the
@@ -376,7 +463,7 @@ catch (AuthenticationError e) { out "bad credentials: " + e.message }
 catch (AccessDeniedError e)   { out "not allowed: " + e.message }
 catch (ModelNotFoundError e)  { out "no such model: " + e.message }
 catch (ValidationError e)     { out "rejected: " + e.message }
-catch (ServerError e)         { out "infra problem, safe to retry: " + e.message }
+catch (ServerError e)         { out "infra problem, auto-retried for read-only calls: " + e.message }
 catch (RpcError e)            { out e.service + "." + e.method + " failed: " + e.message }
 catch (OdooxError e)          { out "odoox misuse: " + e.message }
 ```
@@ -384,7 +471,7 @@ catch (OdooxError e)          { out "odoox misuse: " + e.message }
 | type | when |
 |---|---|
 | `AuthenticationError` | `login()` — missing config, or Odoo rejected the credentials |
-| `ServerError` | psycopg2 / connection-layer failure — wrong `db` name, Postgres down, unreachable. Not your call being wrong; safe to retry (see [Timeout and retries](#timeout-and-retries) for automatic retries) |
+| `ServerError` | psycopg2 / connection-layer failure — wrong `db` name, Postgres down, unreachable. Not your call being wrong; auto-retried for read-only calls (see [Timeout and retries](#timeout-and-retries)) |
 | `AccessDeniedError` | `odoo.exceptions.AccessError`, or a message starting "Access Denied" |
 | `ModelNotFoundError` | "Object X doesn't exist" — wrong model name, e.g. `res.user` instead of `res.users` |
 | `ValidationError` | `odoo.exceptions.ValidationError` / `UserError` — a business-logic rejection |
@@ -398,13 +485,16 @@ everything odoox throws.
 
 Classification reads Odoo's `error.data.name` (the Python exception's class
 path) when present, and falls back to matching the message text Odoo
-itself uses ("Access Denied", "doesn't exist", "database ... does not
-exist") when it isn't. A response odoox doesn't recognize still throws —
-as a plain `RpcError` rather than something more specific — so nothing is
-silently swallowed.
+itself uses ("Access Denied", "doesn't exist", `database "name" ... does
+not exist`) when it isn't. A response odoox doesn't recognize still
+throws — as a plain `RpcError` rather than something more specific — so
+nothing is silently swallowed.
 
 A transport failure (DNS, TLS, timeout) throws from `httpx` underneath,
-not from `odoox` — see the `httpx` README for that shape.
+not from `odoox` — see the `httpx` README for that shape. It's still
+caught and retried internally for read-only calls, per
+[Timeout and retries](#timeout-and-retries); it only surfaces to you
+uncaught once retries (if any) are exhausted.
 
 ## Testing without a live Odoo
 

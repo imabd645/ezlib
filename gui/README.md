@@ -1,6 +1,6 @@
 # gui — GUI Desktop Application Library for EZ
 
-> **Version:** 1.0  
+> **Version:** 1.1  
 > **Import:** `use "gui"`  
 > **File:** `C:\ezlib\gui\main.ez`  
 > **Requires:** EZ GUI runtime built-ins
@@ -672,3 +672,37 @@ btn = win.button("Count", 10, 10, 100, 30, || {
 ---
 
 *Documentation generated from `C:\ezlib\gui\main.ez` — EZ GUI Library*
+## What's New in 1.1
+
+### System Dialogs & Clipboard
+The library now exposes native system dialogs globally.
+``ez
+file = gui.openFileDialog("Title", "Text Files\0*.txt\0All Files\0*.*\0")
+saveFile = gui.saveFileDialog("Save As", "Text Files\0*.txt\0")
+color = gui.chooseColor()  # Returns hex color string
+
+gui.setClipboard("Hello World")
+text = gui.getClipboard()
+``
+
+### Canvas & 2D Drawing
+You can now create a custom drawing surface using the .canvas() widget.
+``ez
+c = win.canvas(400, 400)
+c.beginDraw()
+c.clear(255, 255, 255)
+c.drawRect(10, 10, 100, 100, "blue")
+c.drawCircle(200, 200, 50, "red")
+c.drawText("Canvas Drawing", 50, 300, 24, "green")
+c.endDraw()
+``
+
+### Mouse Events
+All widgets (including Canvas, Buttons, and standard panels) now support full mouse event tracking!
+``ez
+widget.onMouseMove(|x, y| { print(Mouse moved to {x}, {y}) })
+widget.onMouseDown(|x, y| { print(Mouse clicked at {x}, {y}) })
+widget.onMouseUp(|x, y| { print(Mouse released at {x}, {y}) })
+widget.onMouseLeave(|| { print("Mouse left widget area") })
+``
+

@@ -1,119 +1,388 @@
 {
   "registry": "https://packages.ez-lang.site",
   "packages": {
+    "ai": {
+      "version": "2.0.0",
+      "sha256": "5f0feb4b4d55e9783912b1f1d215c8a4ec5fcabfc6301e7e4c18e219656466bb",
+      "installDir": "ai",
+      "direct": true
+    },
+    "args": {
+      "version": "1.0.0",
+      "sha256": "cb88d60c5bfb80465fad2af6b78b4911cc935afdf465e35569956bc9844d2186",
+      "installDir": "args",
+      "direct": true
+    },
     "audio": {
       "version": "2.0.0",
       "sha256": "62cf71dcc5f373177cbd0b281fd5a0c07a19f8f46aa01bc0869a8dea9c030924",
+      "installDir": "audio",
       "direct": true
     },
     "auth": {
       "version": "1.0.1",
       "sha256": "de5bae4b3a2ad0215405a0303d4a2f808e3b213dcfdcd8cfd94b66930cd15a54",
+      "installDir": "auth",
+      "direct": true
+    },
+    "auto": {
+      "version": "1.0.1",
+      "sha256": "9250f93a14720bae7424ca87501903bcd5f0da0808cff08e5344ad19be6c30fe",
+      "installDir": "auto",
+      "direct": true
+    },
+    "bakchodi": {
+      "version": "1.0.0",
+      "sha256": "1e67caa14b403078736309171f6098d3f4002b467863fa6eabb42c4a62f9225d",
+      "installDir": "bakchodi",
+      "direct": true
+    },
+    "cache": {
+      "version": "1.0.1",
+      "sha256": "d1735dbdc7bf235cda62033b620792d264568d5c7e46357671035fb47a2c5586",
+      "installDir": "cache",
+      "direct": true
+    },
+    "collections": {
+      "version": "1.0.0",
+      "sha256": "dfd04f4d3da1344b944b10c664c4bd875574a4e3eb156ab915174a25b479abb2",
+      "installDir": "collections",
+      "direct": true
+    },
+    "color": {
+      "version": "1.0.0",
+      "sha256": "29c61b29db9ed050d61dfbffdf2090c8b13950e565d7c7f75e95a3862c2a6be4",
+      "installDir": "color",
+      "direct": true
+    },
+    "cron": {
+      "version": "1.0.0",
+      "sha256": "1e12f1c3903b92a93bc84fca8415570f7b17023318dd71a5c968db4e62cda546",
+      "installDir": "cron",
       "direct": true
     },
     "crypto": {
       "version": "1.0.3",
       "sha256": "993f9705babc5df60869e8ae8d7235182059a39ffb9e1056cd7339a9150389a4",
-      "direct": false
+      "installDir": "crypto",
+      "direct": true
     },
     "csv": {
       "version": "1.0.1",
       "sha256": "c26e0c4fb0ac9508a491a208dd11540dbbe1e8c5023002a737bc0941fe0e3894",
+      "installDir": "csv",
       "direct": true
     },
     "datetime": {
       "version": "1.0.0",
       "sha256": "b43ea3edbeb9d4a86340f6bbdfef3ff01a179e4e7a7cc67a92d2ccffeaa14e2f",
+      "installDir": "datetime",
       "direct": true
     },
     "db": {
       "version": "1.1.0",
       "sha256": "c0bfd5f207ca6657639781eb8f662bc7699bf2c694b4d1264b3c025dc4e6843a",
+      "installDir": "db",
       "direct": true
+    },
+    "decimal": {
+      "version": "1.0.0",
+      "sha256": "24bbe35e6590c3e3b51b08a0af27038e7acded53fc9e1460ad6cd49d665d81c4",
+      "installDir": "decimal",
+      "direct": true
+    },
+    "diff": {
+      "version": "1.0.0",
+      "sha256": "b435c05e7d41ad008d0b2cd3e953461e133de305768de4db19f74e4e310155f6",
+      "installDir": "diff",
+      "direct": true
+    },
+    "dns": {
+      "version": "1.0.0",
+      "sha256": "03c344259edc7bcede8c2ef3039d79d5c1cc9c29420e58c5abb84ca4544d918d",
+      "installDir": "dns",
+      "direct": true
+    },
+    "email": {
+      "version": "1.0.0",
+      "sha256": "a39366d618657a3f572259e28badd973ceb2140c2024fd1a1c37d31a79bdff36",
+      "installDir": "email",
+      "direct": false
     },
     "env": {
       "version": "1.0.0",
       "sha256": "338e30a9afff127e442d85a03be779fbacee116020d3b5e525ed0dcf284b1d73",
+      "installDir": "env",
       "direct": true
     },
     "ffi": {
       "version": "1.0.0",
       "sha256": "cef6303c371b89f91f8857abf8d26e4d57a93afb7f1326865a04827dbfbb21b6",
+      "installDir": "ffi",
       "direct": true
     },
     "fs": {
-      "version": "1.0.1",
-      "sha256": "9d9c6a0b4bfe408218d4ad908e0f820bb56f6d2931cfdeaf561390b93ab40025",
+      "version": "1.1.1",
+      "sha256": "d9f2fe321d621ba61f7befdbedb35537c3c2b4156b5ec17bf9e3d1d6c27109c9",
+      "installDir": "fs",
+      "direct": true
+    },
+    "gui": {
+      "version": "1.0.0",
+      "sha256": "3a878de997297c424da8a87b06971ca123428eac905f1cd1c0d04101b90c1749",
+      "installDir": "gui",
+      "direct": true
+    },
+    "http": {
+      "version": "1.0.0",
+      "sha256": "444618400e040734c27b9e487132a12460041d39b4ced50b7a59182975416849",
+      "installDir": "http",
       "direct": true
     },
     "httpx": {
       "version": "1.0.1",
       "sha256": "a94d49dcd92f5e59a1495cb7ecba7bdd845fbd22a3f6f71975aade508c22e6b9",
+      "installDir": "httpx",
+      "direct": true
+    },
+    "i18n": {
+      "version": "1.0.0",
+      "sha256": "49c9df3720ffc9a8bb702d7aa80174d48f05766cfd1c326a75dbda5dd4611c40",
+      "installDir": "i18n",
+      "direct": true
+    },
+    "ini": {
+      "version": "1.0.0",
+      "sha256": "65c0b6eae9ba37092eb3f487e27b63a1d0f50eff87bda16142532197339c9742",
+      "installDir": "ini",
       "direct": true
     },
     "jwt": {
       "version": "1.0.0",
       "sha256": "dfde366e9f67b876ae552e738283e57e1e33ea6b0fee6f2b6f056705c330f95f",
+      "installDir": "jwt",
+      "direct": true
+    },
+    "markdown": {
+      "version": "1.0.0",
+      "sha256": "6155ed45ee869f0c64b7278b9cec5a31c1fbc4167b3c91d83499fb8e4cf1bf44",
+      "installDir": "markdown",
+      "direct": true
+    },
+    "math": {
+      "version": "1.0.1",
+      "sha256": "1327795309a3a105a8d3f771b2cfba26dd0dce45c1c86d7d1e8d195403cad27c",
+      "installDir": "math",
+      "direct": true
+    },
+    "migrate": {
+      "version": "1.1.0",
+      "sha256": "8f0654f8bcaaa0b6f5e12643d6117e688d7a4a3832e1bde766d6e743e5225568",
+      "installDir": "migrate",
+      "direct": true
+    },
+    "oauth": {
+      "version": "1.0.0",
+      "sha256": "47b44119b1be128c24d9db8cbab2fc5acc86197fd21ee8e85bbdb4938426ee50",
+      "installDir": "oauth",
       "direct": true
     },
     "odoox": {
-      "version": "0.1.6",
-      "sha256": "350fa752712ccd7d3ce29cfcea8bbebabb5aa557e76e16aac5fd8f224116cd69",
+      "version": "0.1.7",
+      "sha256": "0f9a6347ed963221a5713e6fc84430a333d87594272f05ad8658df4a933c9f90",
+      "installDir": "odoox",
       "direct": true
     },
     "orm": {
-      "version": "1.0.0",
-      "sha256": "a803f1565c9bbcd57dee3b23eb0feff1774aece3429c54e39442dca357fc515b",
+      "version": "1.2.0",
+      "sha256": "c4d24fa522d6a158763a6223e9a76fc90f4cfa603f97279ff728456828d0dff2",
+      "installDir": "orm",
       "direct": true
     },
     "os": {
       "version": "1.0.0",
       "sha256": "7be80f7fcfc79c80132f6dfff3a03fe91869bcf73b602104bd260cf3210c2c04",
+      "installDir": "os",
+      "direct": true
+    },
+    "password": {
+      "version": "1.0.1",
+      "sha256": "fb2f22e32561ffa7c39a7ab2f11a92d483a0e054242d7f74611222e354730632",
+      "installDir": "password",
       "direct": true
     },
     "pdf": {
       "version": "1.0.0",
       "sha256": "af11baf676eac4410d84a1556a872b19e9e50e548560fedc20bdb0c1f95ca3a7",
+      "installDir": "pdf",
+      "direct": true
+    },
+    "postgres": {
+      "version": "1.0.0",
+      "sha256": "b446783c48d95cf7e791dd2c3ced9e3d17963ab2798ca2625438b1adc52f8a02",
+      "installDir": "postgres",
+      "direct": false
+    },
+    "progress": {
+      "version": "1.0.0",
+      "sha256": "15dd30b3c757f8797891c14ed2df26e2dfbb13955dd2d1a7b5649c3c73dacbcd",
+      "installDir": "progress",
       "direct": true
     },
     "qr": {
       "version": "1.0.0",
       "sha256": "7f0bab7ebc6d6ac8427c74457c6c8548f858662169f8b15317fe66725bfa0804",
+      "installDir": "qr",
+      "direct": true
+    },
+    "queue": {
+      "version": "1.0.0",
+      "sha256": "a78852f20b0dba7c43ccbde4051a2994de31a0c4d86f106182d16b727617f428",
+      "installDir": "queue",
+      "direct": true
+    },
+    "ratelimit": {
+      "version": "1.0.0",
+      "sha256": "16f472b8d4d13f843ceb521bfad8a144cd5343ff7be6df4b31cdaebb8296a1cb",
+      "installDir": "ratelimit",
+      "direct": true
+    },
+    "redis": {
+      "version": "1.0.0",
+      "sha256": "1b38af31e4481daaf03467feb2062cfe4c18e3abf11e24695d47b1242b5b64fe",
+      "installDir": "redis",
+      "direct": true
+    },
+    "retry": {
+      "version": "1.0.0",
+      "sha256": "c2acf895e145e2a1e5557f0a4b35d9735ea3cb40b82040633dc7b9e00bbb0638",
+      "installDir": "retry",
+      "direct": true
+    },
+    "runtime": {
+      "version": "1.0.0",
+      "sha256": "cfa309d8e3ec7a5f9b255a6a9897d43854c75bfb5008f847202c3499cad0bd29",
+      "installDir": "runtime",
+      "direct": true
+    },
+    "s3": {
+      "version": "1.0.0",
+      "sha256": "e05ea9d96044d42f211cd256286c950ff6b094b2d9059033f26c28ba1af1aaa9",
+      "installDir": "s3",
+      "direct": true
+    },
+    "semver": {
+      "version": "1.0.0",
+      "sha256": "f527a539268cf450692a095d21666ea39d8cedeedbff553929dbcccd03b96c71",
+      "installDir": "semver",
       "direct": true
     },
     "socket": {
       "version": "1.0.0",
       "sha256": "472dc761a15148f7332d06dfe9d080a654e30fd9b2c4b7476537b6606f02573c",
+      "installDir": "socket",
       "direct": true
     },
     "sqlite": {
       "version": "1.0.0",
       "sha256": "5ed9e8f20558ee89bd83fabee6d03e666f99586cca587a93d0bcb37543f5dadc",
-      "direct": false
+      "installDir": "sqlite",
+      "direct": true
+    },
+    "sysinfo": {
+      "version": "1.0.0",
+      "sha256": "1e9a5a183956fdae1f56c0da347161008e73b09e65a93719d257182bb3ddc6cc",
+      "installDir": "sysinfo",
+      "direct": true
+    },
+    "table": {
+      "version": "1.0.0",
+      "sha256": "38aabaf4362f04fd901aa6129e0146337e328d4f354e78a83fa2dcda0cf002ca",
+      "installDir": "table",
+      "direct": true
+    },
+    "template": {
+      "version": "1.0.0",
+      "sha256": "1008ffc7187b5fb91915e2f7a9cf99ca6b756ee408038a394c8c21b717b4cb49",
+      "installDir": "template",
+      "direct": true
     },
     "testing": {
       "version": "1.0.1",
       "sha256": "c02a0ca42e046253b1585956892192cff28f0e016a5f73ff8c7bd5d652f6d804",
+      "installDir": "testing",
+      "direct": true
+    },
+    "text": {
+      "version": "1.0.0",
+      "sha256": "f197cf677634aaf809676a21b2e5ee27820437cc2ddfe62ad891de1e69ecabb1",
+      "installDir": "text",
       "direct": true
     },
     "thread": {
       "version": "1.0.0",
       "sha256": "e372bb45e4cb2d498e530940fc7afbf132909ab6c5916b5cc7d4b979607219c9",
+      "installDir": "thread",
+      "direct": true
+    },
+    "toml": {
+      "version": "1.0.0",
+      "sha256": "ed80734138480e5902e79e5a131b078bb0fc2789816bff5b7cb8554e9b8d248a",
+      "installDir": "toml",
+      "direct": true
+    },
+    "totp": {
+      "version": "1.0.1",
+      "sha256": "32f3e63eaf46e1e41d434239579993568ed7d6b7ae92fc3faee7c0ce29673ded",
+      "installDir": "totp",
+      "direct": true
+    },
+    "ulid": {
+      "version": "1.0.1",
+      "sha256": "318189a160cbbe39910e3ae2b36c7e6f52dbcff4d2525ee51f05cc623c2e3bd4",
+      "installDir": "ulid",
+      "direct": true
+    },
+    "uuid": {
+      "version": "1.0.2",
+      "sha256": "db7986d7723a08402308afdc2e64e3f76f12883c3f4c0d8c4a8e2b82b27e22a3",
+      "installDir": "uuid",
+      "direct": true
+    },
+    "validate": {
+      "version": "1.0.0",
+      "sha256": "7e52db543f7bdd7a953416d7a508b1428634cf2104abe373aa28102963198e71",
+      "installDir": "validate",
       "direct": true
     },
     "web": {
       "version": "1.0.0",
       "sha256": "8a04187f5dd7d455e250e04fb5446b6a414b9015796a0274561e272e8e7cfe92",
+      "installDir": "web",
       "direct": true
     },
     "webcam": {
       "version": "1.0.0",
       "sha256": "ef5573d1e452e03042d3a1db5518aaa5b58a6fabd6fdf160fa47b68376641f2a",
+      "installDir": "webcam",
       "direct": true
     },
     "websocket": {
       "version": "1.0.1",
       "sha256": "7dc0287e4381e103830517f7cca3ebd3881085016288dc7f534d6fe1069a6a97",
+      "installDir": "websocket",
+      "direct": true
+    },
+    "xml": {
+      "version": "1.0.0",
+      "sha256": "bee3e4369b8169ccd4ae42364843800bdfc5eef659a0edbffa5217fcee660d68",
+      "installDir": "xml",
+      "direct": true
+    },
+    "yaml": {
+      "version": "1.0.0",
+      "sha256": "c3f6b769982708d0c0d2bb947b8457607103bdab6672887c40fbd2d469c29168",
+      "installDir": "yaml",
       "direct": true
     }
   }
