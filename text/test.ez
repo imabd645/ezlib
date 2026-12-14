@@ -41,14 +41,14 @@ task longestLine(text) {
 
 out "text tests"
 
-# ── characters, not bytes ───────────────────────────────────────────────────
+# ── characters, not bytes (len() counts characters since the UTF-8 string work)  ───────────────────────────────────────────────────
 # The premise of the whole package.
 check("ascii is the same either way", charCount("hello"), 5)
-check("len disagrees on an accent", len("café"), 5)
+check("len agrees: it counts characters", len("café"), 4)
 check("charCount does not", charCount("café"), 4)
 check("two-byte characters", charCount("naïve"), 5)
 check("three-byte characters", charCount("日本語"), 3)
-check("and len counts nine bytes for them", len("日本語"), 9)
+check("and len counts three characters for them", len("日本語"), 3)
 check("an emoji is one character", charCount("ok 👍"), 4)
 check("empty", charCount(""), 0)
 

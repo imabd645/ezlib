@@ -66,7 +66,20 @@ export model Response {
         give contains(kind, "json")
     }
 
-    task contentLength() { give len(self.body) }
+    # Size of the body in BYTES. len() counts characters, which is not the same
+    # thing for anything non-ASCII or binary, so the server's own Content-Length
+    # wins when it sent one; the character count is only the fallback.
+    task contentLength() {
+        // A HEAD (or 204) response repeats the resource's Content-Length but
+        // carries no body, so an empty body is always 0.
+        when len(self.body) == 0 { give 0 }
+        declared = self.header("content-length")
+        when declared != nil {
+            n = num(str(declared))
+            when n >= 0 { give floor(n) }
+        }
+        give len(self.body)
+    }
 
     # Parsed body. Throws with the start of the body attached, because "invalid
     # JSON" without the text is a message you cannot act on -- most often it is
@@ -92,10 +105,11 @@ export model Response {
         give octets
     }
 
-    # Writes the body byte for byte. Safe for images and archives.
+    # Writes the body byte for byte. Safe for images and archives. Returns the
+    # number of bytes written (the file's size, not the character count).
     task save(path) {
         writeFile(path, self.body)
-        give len(self.body)
+        give File.size(path)
     }
 
     # For the "this must have worked" case. The message carries the status and

@@ -1,14 +1,22 @@
 # ============================================================================
-# EZ Standard Library: ezcrypto (v2.0)
-# Features:
-#   - SecureRandom  — BCryptGenRandom FFI (cryptographically secure)
-#   - Hash          — SHA-256, SHA-1, MD5 via Windows CryptoAPI (Advapi32)
-#   - HMAC          — HMAC-SHA256/SHA1/MD5 (pure EZ, using Hash)
-#   - AES           — AES-128/192/256 CBC via Windows CryptoAPI (Advapi32)
-#   - PBKDF2        — Password key derivation using HMAC-SHA256
-#   - UUID          — UUID v4 via SecureRandom
-#   - Base64        — encode / decode (unchanged from v1)
-#   - RC4           — DEPRECATED, kept for compatibility
+# EZ Standard Library: ezcrypto (v1.1)
+#
+#   SecureRandom   OS random bytes, hex/base64/url-safe tokens, unbiased picks
+#   Hash           SHA-1/256/384/512, MD5            (Windows CryptoAPI)
+#   HMAC           HMAC over the same hashes, plus constant-time verify()
+#   HKDF           RFC 5869 key derivation (extract / expand)
+#   PBKDF2         password key derivation, SHA-1/256/384/512 (native bcrypt)
+#   AESGCM         authenticated encryption, AES-128/192/256-GCM (CNG)
+#   AES            AES-CBC (CryptoAPI) -- no integrity check, prefer AESGCM
+#   Base64 / Hex   encode and decode, standard and URL-safe alphabets
+#   ConstantTime   timing-safe equality for tags, tokens and digests
+#   Crypto         one-call helpers: encrypt(password, text), decrypt(...)
+#   RC4            DEPRECATED, kept for compatibility
+#
+# Strings are hashed, keyed and encrypted as their stored UTF-8 BYTES (for
+# text, that is its UTF-8 encoding; for a string built with bytesToString(),
+# its raw bytes are preserved). Binary data (keys, digests, ciphertext) is
+# best passed and returned as byte ARRAYS.
 # ============================================================================
 
 # ============================================================================
@@ -59,6 +67,22 @@ _CRYPT_MODE_CBC      = 1
 _BCRYPT_USE_SYS_RNG  = 2
 _PLAINTEXTKEYBLOB    = 8
 _CUR_BLOB_VERSION    = 2
+
+# ============================================================================
+# Errors
+# ============================================================================
+
+# Raised for every failure this library can name: a bad key length, a malformed
+# Base64 string, a failed authentication tag. Catch it to tell "the crypto said
+# no" apart from a bug in your own code.
+export model CryptoError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "CryptoError: " + self.message }
+}
 
 # ============================================================================
 # Internal Helpers
@@ -139,26 +163,73 @@ task _hexToBytes(hex) {
     give result
 }
 
-# Raw bytes of a string, exactly as stored.
+# The number of BYTES in an EZ string's stored memory.
 #
-# ord(substr(s, i, 1)) gives a CODEPOINT, while len(s) counts BYTES, so the two
-# disagree the moment a string holds anything non-ASCII. os_write_string memcpy's
-# the real bytes, so writing and reading them back is the only way to get a
-# faithful byte array.
+# len(s), substr() and ord() count CHARACTERS, not bytes, so len("café") is 4
+# while the text is 5 bytes long. Anything that hands a string's memory to a
+# native API with len(s) as the size therefore reads or writes the wrong number
+# of bytes: a digest covered only the first len(s) bytes (so every hash of
+# non-ASCII text was wrong), and a buffer sized len(s)+1 overflowed when the
+# string was copied in. `buffer(s)` copies the underlying std::string, so
+# buf_size() reports the true byte length.
+task _stringByteLength(s) {
+    give buf_size(buffer(str(s)))
+}
+
+# Raw bytes of a string, or the array itself if one is passed.
+#
+# An EZ string stores UTF-8 bytes: for text those bytes ARE its UTF-8 encoding,
+# and a binary string built with bytesToString()/buf_to_str() keeps its bytes
+# unchanged (including sequences that are not valid UTF-8). Taking the stored
+# bytes directly therefore works for both. Never re-encode the characters with
+# ord()/chr(): a byte above 127 that is not part of valid UTF-8 would expand
+# into two bytes and corrupt the data.
 task _rawBytes(s) {
-    n = len(s)
+    when typeOf(s) == "array" { give s }
+    body = str(s)
+    n = _stringByteLength(body)
+    when n == 0 { give [] }
     buf = os_alloc(n + 1)
-    os_write_string(buf, 0, s)
+    os_write_string(buf, 0, body)
     result = _readBuffer(buf, n)
     os_free(buf)
     give result
 }
 
+# Bytes to text. Going through a buffer keeps the bytes intact; building the
+# string with chr() per byte would turn every byte above 127 into a different
+# character.
+task _bytesToText(octets) {
+    total = len(octets)
+    when total == 0 { give "" }
+    buf = os_alloc(total + 1)
+    i = 0
+    while i < total {
+        os_write_byte(buf, i, octets[i] & 255)
+        i = i + 1
+    }
+    text = buf_to_str(os_buffer_from_ptr(buf, total))
+    os_free(buf)
+    give text
+}
+
+# A key as a byte array, checked to be an AES key size.
+task _checkAesKey(key, who) {
+    when key == nil { throw CryptoError(who + ": key is required") }
+    keyBytes = _rawBytes(key)
+    n = len(keyBytes)
+    when n != 16 and n != 24 and n != 32 {
+        throw CryptoError(who + ": key must be 16, 24 or 32 bytes (got " + str(n) + ")")
+    }
+    give keyBytes
+}
+
 # Internal: hash text with the given CryptoAPI algorithm ID, return byte array
 #
-# `text` may be a string OR an array of byte values. Binary MUST be passed as an
-# array: an EZ string is UTF-8, so a byte >= 128 assembled with chr() is stored as
-# a two-byte sequence and the hash silently sees different input than intended.
+# `text` may be a string OR an array of byte values. For a string, the stored
+# bytes are hashed directly with the real byte length (len() counts characters,
+# which undercounts non-ASCII text and binary strings). Byte arrays remain the
+# safest way to pass binary that may have gone through string operations.
 task _hashBytes(text, algId, hashSize) {
     inBuf   = 0
     inLen   = 0
@@ -169,8 +240,10 @@ task _hashBytes(text, algId, hashSize) {
         ownsBuf = true
         repeat i = 0 to inLen - 1 { os_write_byte(inBuf, i, text[i] & 255) }
     } other {
-        inBuf = text
-        inLen = len(text)
+        // Hand the string's memory over directly with its true byte length.
+        body = str(text)
+        inBuf = body
+        inLen = _stringByteLength(body)
     }
 
     hProv = _acquireCtx()
@@ -223,6 +296,10 @@ task _hashBytes(text, algId, hashSize) {
 export model SecureRandom {
     # Generate n cryptographically secure random bytes → array of ints [0..255]
     static task bytes(n) {
+        when type(n) != "integer" or n < 0 {
+            throw CryptoError("SecureRandom.bytes: n must be a whole number >= 0 (got " + str(n) + ")")
+        }
+        when n == 0 { give [] }
         buf = os_alloc(n + 8)
         rc  = os_call(_fBCryptGenRandom, "int", 0, buf, n, _BCRYPT_USE_SYS_RNG)
         when rc != 0 {
@@ -231,6 +308,67 @@ export model SecureRandom {
         }
         result = _readBuffer(buf, n)
         os_free(buf)
+        give result
+    }
+
+    # n random bytes as lowercase hex (2n characters).
+    static task hex(n) { give _toHex(SecureRandom.bytes(n)) }
+
+    # n random bytes as standard Base64.
+    static task base64(n) { give Base64.encode(SecureRandom.bytes(n)) }
+
+    # A URL-safe, unpadded token carrying n random bytes (n = 32 gives 256 bits,
+    # 43 characters). Safe in a URL, a cookie or a filename. The default for
+    # session ids, API keys and password-reset links.
+    static task token(n = 32) { give Base64.encodeUrl(SecureRandom.bytes(n)) }
+
+    # A random string of `length` characters drawn from `alphabet`, with every
+    # character equally likely (no modulo bias).
+    #   SecureRandom.string(8, "0123456789")   -> a PIN
+    static task string(length, alphabet) {
+        when type(length) != "integer" or length < 0 {
+            throw CryptoError("SecureRandom.string: length must be a whole number >= 0 (got " + str(length) + ")")
+        }
+        letters = str(alphabet)
+        count = len(letters)
+        when count < 1 { throw CryptoError("SecureRandom.string: alphabet is empty") }
+        parts = []
+        i = 0
+        while i < length {
+            push(parts, substr(letters, SecureRandom.randInt(0, count - 1), 1))
+            i = i + 1
+        }
+        give join(parts, "")
+    }
+
+    # `length` random letters and digits.
+    static task alphanumeric(length) {
+        give SecureRandom.string(length, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    }
+
+    # One element of a non-empty array, chosen uniformly.
+    static task pick(items) {
+        when type(items) != "array" or len(items) == 0 {
+            throw CryptoError("SecureRandom.pick: needs a non-empty array")
+        }
+        give items[SecureRandom.randInt(0, len(items) - 1)]
+    }
+
+    # A shuffled COPY of an array (Fisher-Yates); the original is untouched.
+    static task shuffle(items) {
+        when type(items) != "array" {
+            throw CryptoError("SecureRandom.shuffle: needs an array")
+        }
+        result = []
+        get item in items { push(result, item) }
+        i = len(result) - 1
+        while i > 0 {
+            j = SecureRandom.randInt(0, i)
+            held = result[i]
+            result[i] = result[j]
+            result[j] = held
+            i = i - 1
+        }
         give result
     }
 
@@ -318,6 +456,24 @@ export model HMAC {
     static task sha384(key, message) { give HMAC._compute(key, message, _CALG_SHA_384, 48, 128) }
     static task sha512(key, message) { give HMAC._compute(key, message, _CALG_SHA_512, 64, 128) }
     static task sha1(key, message)   { give HMAC._compute(key, message, _CALG_SHA1,    20, 64) }
+
+    # Checks a received HMAC (hex) against the one computed from key and message,
+    # in constant time. Use this, not ==, to verify a webhook signature or a
+    # signed cookie: == stops at the first differing character, which lets an
+    # attacker recover a valid signature one character at a time.
+    #   HMAC.verify(secret, body, signatureHex)               -- HMAC-SHA256
+    #   HMAC.verify(secret, body, signatureHex, "sha512")
+    static task verify(key, message, expectedHex, algorithm = "sha256") {
+        a = lower(str(algorithm))
+        actual = ""
+        when a == "sha256" { actual = HMAC.sha256(key, message) }
+        other when a == "sha384" { actual = HMAC.sha384(key, message) }
+        other when a == "sha512" { actual = HMAC.sha512(key, message) }
+        other when a == "sha1" { actual = HMAC.sha1(key, message) }
+        other when a == "md5" { actual = HMAC.md5(key, message) }
+        other { throw CryptoError("HMAC.verify: unsupported algorithm '" + str(algorithm) + "'") }
+        give ConstantTime.equals(lower(trim(str(expectedHex))), actual)
+    }
     static task md5(key, message)    { give HMAC._compute(key, message, _CALG_MD5,     16, 64) }
 
     # RFC 2104. Everything here stays in BYTE ARRAYS.
@@ -415,7 +571,7 @@ task _bytesToBuffer(octets) {
 # Derives keyLen bytes from byte arrays, or nil when the native path is
 # unavailable. Never a partial or zeroed key: a silently weak result would be
 # worse than falling back.
-export task pbkdf2Native(passwordBytes, saltBytes, iterations, keyLen) {
+export task pbkdf2Native(passwordBytes, saltBytes, iterations, keyLen, algorithm = "SHA256") {
     when _fBCryptDerive == 0 or typeOf(_fBCryptDerive) == "nil" { give nil }
     algName = nil
     algHandle = nil
@@ -424,7 +580,7 @@ export task pbkdf2Native(passwordBytes, saltBytes, iterations, keyLen) {
     outBuf = nil
     result = nil
     try {
-        algName = _wideString("SHA256")
+        algName = _wideString(algorithm)
         algHandle = os_alloc(8)
         repeat i = 0 to 7 { os_write_byte(algHandle, i, 0) }
         status = os_call(_fBCryptOpenAlg, "int", algHandle, algName, 0, _BCRYPT_ALG_HANDLE_HMAC_FLAG)
@@ -455,19 +611,33 @@ export model PBKDF2 {
     # Raw derived BYTES, native where possible. This is what SCRAM and any
     # other protocol that feeds the key into further HMACs needs -- going
     # through hex and back would be lossy busywork.
-    static task deriveBytes(passwordBytes, saltBytes, iterations, keyLen) {
-        fast = pbkdf2Native(passwordBytes, saltBytes, iterations, keyLen)
-        when fast != nil { give fast }
-        hex = PBKDF2.derive(bytesToString(passwordBytes), bytesToString(saltBytes), iterations, keyLen)
-        octets = []
-        index = 0
-        while index + 1 < len(hex) {
-            high = indexOf("0123456789abcdef", substr(hex, index, 1))
-            low = indexOf("0123456789abcdef", substr(hex, index + 1, 1))
-            push(octets, high * 16 + low)
-            index = index + 2
+    #
+    # passwordBytes / saltBytes: byte arrays, or strings (taken as UTF-8).
+    # hash: "sha1", "sha256" (default), "sha384" or "sha512".
+    static task deriveBytes(passwordBytes, saltBytes, iterations, keyLen, hash = "sha256") {
+        pw = _rawBytes(passwordBytes)
+        salt = _rawBytes(saltBytes)
+        when type(iterations) != "integer" or iterations < 1 {
+            throw CryptoError("PBKDF2: iterations must be a whole number >= 1 (got " + str(iterations) + ")")
         }
-        give octets
+        when type(keyLen) != "integer" or keyLen < 1 {
+            throw CryptoError("PBKDF2: keyLen must be a whole number >= 1 (got " + str(keyLen) + ")")
+        }
+        h = lower(str(hash))
+        algName = ""
+        when h == "sha256" { algName = "SHA256" }
+        other when h == "sha1" { algName = "SHA1" }
+        other when h == "sha384" { algName = "SHA384" }
+        other when h == "sha512" { algName = "SHA512" }
+        other { throw CryptoError("PBKDF2: unsupported hash '" + str(hash) + "' (use sha1, sha256, sha384 or sha512)") }
+
+        fast = pbkdf2Native(pw, salt, iterations, keyLen, algName)
+        when fast != nil { give fast }
+        // The pure-EZ path only does SHA-256, and is far slower at real iteration counts.
+        when h != "sha256" {
+            throw CryptoError("PBKDF2: native bcrypt PBKDF2 is unavailable, and the fallback only supports sha256")
+        }
+        give PBKDF2._deriveSha256(pw, salt, iterations, keyLen)
     }
 
     # Derive a key from password + salt.
@@ -476,16 +646,18 @@ export model PBKDF2 {
     static task derive(password, salt, iterations, keyLen) {
         when not iterations { iterations = 100000 }
         when not keyLen     { keyLen     = 32      }
+        give _toHex(PBKDF2._deriveSha256(_rawBytes(password), _rawBytes(salt), iterations, keyLen))
+    }
 
+    # RFC 2898 PBKDF2-HMAC-SHA256 over byte arrays, in pure EZ.
+    #
+    # Everything stays in BYTE ARRAYS via HMAC.raw. Building the salt block and
+    # each U_{n-1} with chr() turned every byte >= 128 into a two-byte UTF-8
+    # sequence, so from the second iteration onward the PRF was fed the wrong
+    # input and the derived key did not match the spec.
+    static task _deriveSha256(passBytes, saltBytes, iterations, keyLen) {
         result   = []
         blockNum = 1
-
-        # Everything below stays in BYTE ARRAYS via HMAC.raw. Building the salt
-        # block and each U_{n-1} with chr() turned every byte >= 128 into a
-        # two-byte UTF-8 sequence, so from the second iteration onward the PRF was
-        # fed the wrong input and the derived key did not match the spec.
-        passBytes = _rawBytes(password)
-        saltBytes = _rawBytes(salt)
 
         while len(result) < keyLen {
             # F(P, S, c, i) = U1 ⊕ U2 ⊕ ... ⊕ Uc
@@ -514,44 +686,140 @@ export model PBKDF2 {
             }
             blockNum = blockNum + 1
         }
+        give result
+    }
+}
 
-        give _toHex(result)
+# ============================================================================
+# HKDF — HMAC-based key derivation (RFC 5869)
+#
+# PBKDF2 turns a low-entropy PASSWORD into a key (slow on purpose). HKDF is for
+# input that is already a strong secret -- a shared secret from a key exchange,
+# a master key -- and splits it into as many independent keys as you need: one
+# for encryption, one for MACs, one per session. Give each purpose its own
+# `info` string and the keys are unrelated.
+#
+#   okm = HKDF.derive(masterKey, salt, "session-encryption", 32)
+# ============================================================================
+export model HKDF {
+    static task _params(hash) {
+        h = lower(str(hash))
+        when h == "sha256" { give { "alg": _CALG_SHA_256, "len": 32, "block": 64 } }
+        when h == "sha384" { give { "alg": _CALG_SHA_384, "len": 48, "block": 128 } }
+        when h == "sha512" { give { "alg": _CALG_SHA_512, "len": 64, "block": 128 } }
+        when h == "sha1"   { give { "alg": _CALG_SHA1,    "len": 20, "block": 64 } }
+        throw CryptoError("HKDF: unsupported hash '" + str(hash) + "' (use sha1, sha256, sha384 or sha512)")
+    }
+
+    # Step 1: concentrate the input keying material into a fixed-size
+    # pseudo-random key. `salt` may be nil (treated as hashLen zero bytes).
+    static task extract(salt, ikm, hash = "sha256") {
+        p = HKDF._params(hash)
+        saltBytes = []
+        when salt != nil { saltBytes = _rawBytes(salt) }
+        when len(saltBytes) == 0 {
+            i = 0
+            while i < p["len"] {
+                push(saltBytes, 0)
+                i = i + 1
+            }
+        }
+        give HMAC.raw(saltBytes, _rawBytes(ikm), p["alg"], p["len"], p["block"])
+    }
+
+    # Step 2: stretch the pseudo-random key into `length` bytes, bound to `info`.
+    # length is at most 255 * the hash size.
+    static task expand(prk, info, length, hash = "sha256") {
+        p = HKDF._params(hash)
+        when type(length) != "integer" or length < 1 or length > 255 * p["len"] {
+            throw CryptoError("HKDF: length must be 1.." + str(255 * p["len"]) + " bytes for " + str(hash) + " (got " + str(length) + ")")
+        }
+        prkBytes = _rawBytes(prk)
+        infoBytes = []
+        when info != nil { infoBytes = _rawBytes(info) }
+
+        okm = []
+        t = []
+        counter = 1
+        while len(okm) < length {
+            input = []
+            get b in t { push(input, b) }
+            get b in infoBytes { push(input, b) }
+            push(input, counter)
+            t = HMAC.raw(prkBytes, input, p["alg"], p["len"], p["block"])
+            get b in t {
+                when len(okm) < length { push(okm, b) }
+            }
+            counter = counter + 1
+        }
+        give okm
+    }
+
+    # extract + expand in one call. Returns `length` key bytes.
+    static task derive(ikm, salt, info, length, hash = "sha256") {
+        give HKDF.expand(HKDF.extract(salt, ikm, hash), info, length, hash)
+    }
+
+    static task deriveHex(ikm, salt, info, length, hash = "sha256") {
+        give _toHex(HKDF.derive(ikm, salt, info, length, hash))
     }
 }
 
 # ============================================================================
 # AES — AES-128 / AES-192 / AES-256 in CBC mode via Windows CryptoAPI
 #
-# encrypt(key, iv, plaintext) → Base64 ciphertext
-# decrypt(key, iv, cipherBase64) → plaintext string
+# CBC encrypts but does NOT authenticate: anyone who can change the ciphertext
+# can flip plaintext bits, and a wrong key often decrypts to garbage instead of
+# failing. Use AESGCM for anything new; this stays for data that already uses CBC.
 #
-# key: string of exactly 16, 24, or 32 characters (bytes)
-# iv:  string of exactly 16 characters (AES block size)
+# encrypt(key, iv, plaintext)    -> Base64 ciphertext
+# decrypt(key, iv, cipherBase64) -> plaintext string
+# encryptBytes / decryptBytes    -> the same over byte arrays
+#
+# key: 16, 24 or 32 BYTES -- a string (its UTF-8 bytes) or a byte array
+# iv:  16 bytes; use a fresh AES.generateIv() for every message
 # ============================================================================
 export model AES {
-    static task encrypt(key, iv, plaintext) {
-        # Convert plaintext string → byte array
-        ptBytes = []
-        repeat i = 0 to len(plaintext) - 1 {
-            push(ptBytes, ord(substr(plaintext, i, 1)))
+    # A fresh random key of `bits` (128, 192 or 256) as a byte array.
+    static task generateKey(bits = 256) {
+        when bits != 128 and bits != 192 and bits != 256 {
+            throw CryptoError("AES.generateKey: bits must be 128, 192 or 256 (got " + str(bits) + ")")
         }
-        give AES._process(key, iv, ptBytes, true)
+        give SecureRandom.bytes(bits / 8)
+    }
+
+    # A fresh random 16-byte IV. Reusing an IV under one key leaks information.
+    static task generateIv() { give SecureRandom.bytes(16) }
+
+    static task encrypt(key, iv, plaintext) {
+        give Base64.encode(AES._process(key, iv, _rawBytes(plaintext), true))
     }
 
     static task decrypt(key, iv, cipherBase64) {
-        cipherBytes = Base64.decodeToBytes(cipherBase64)
-        give AES._process(key, iv, cipherBytes, false)
+        give _bytesToText(AES._process(key, iv, Base64.decodeToBytes(cipherBase64), false))
     }
 
-    # Encrypt/decrypt raw byte array. isEncrypt=true → returns Base64 string.
-    # isEncrypt=false → returns plaintext string.
+    static task encryptBytes(key, iv, dataBytes) {
+        give AES._process(key, iv, _rawBytes(dataBytes), true)
+    }
+
+    static task decryptBytes(key, iv, cipherBytes) {
+        give AES._process(key, iv, _rawBytes(cipherBytes), false)
+    }
+
+    # Encrypt/decrypt a byte array with PKCS#7 padding. Returns a byte array.
     static task _process(key, iv, dataBytes, isEncrypt) {
-        keyLen = len(key)
+        keyBytes = _checkAesKey(key, "AES")
+        keyLen = len(keyBytes)
         algId  = 0
         when keyLen == 16 { algId = _CALG_AES_128 }
         other when keyLen == 24 { algId = _CALG_AES_192 }
-        other when keyLen == 32 { algId = _CALG_AES_256 }
-        other { throw "AES: key must be 16, 24, or 32 bytes (got " + str(keyLen) + ")" }
+        other { algId = _CALG_AES_256 }
+
+        ivBytes = _rawBytes(iv)
+        when len(ivBytes) != 16 {
+            throw CryptoError("AES: iv must be 16 bytes (got " + str(len(ivBytes)) + ")")
+        }
 
         hProv = _acquireCtx()
 
@@ -572,7 +840,7 @@ export model AES {
         os_write_byte(keyBlob, 10, (keyLen >> 16) & 255)
         os_write_byte(keyBlob, 11, (keyLen >> 24) & 255)
         repeat i = 0 to keyLen - 1 {
-            os_write_byte(keyBlob, 12 + i, ord(substr(key, i, 1)))
+            os_write_byte(keyBlob, 12 + i, keyBytes[i])
         }
 
         hKeyBuf = os_alloc(8)
@@ -581,7 +849,7 @@ export model AES {
         when rc == 0 {
             os_free(hKeyBuf)
             os_call(_fCryptReleaseContext, "int", hProv, 0)
-            throw "AES: CryptImportKey failed"
+            throw CryptoError("AES: CryptImportKey failed")
         }
         hKey = os_read_uint64(hKeyBuf, 0)
         os_free(hKeyBuf)
@@ -594,11 +862,7 @@ export model AES {
 
         # Set IV (16 bytes)
         ivBuf = os_alloc(16)
-        ivLen = len(iv)
-        repeat i = 0 to 15 {
-            when i < ivLen { os_write_byte(ivBuf, i, ord(substr(iv, i, 1))) }
-            other          { os_write_byte(ivBuf, i, 0) }
-        }
+        repeat i = 0 to 15 { os_write_byte(ivBuf, i, ivBytes[i]) }
         os_call(_fCryptSetKeyParam, "int", hKey, _KP_IV, ivBuf, 0)
         os_free(ivBuf)
 
@@ -606,8 +870,10 @@ export model AES {
         dataLen = len(dataBytes)
         bufSize = dataLen + 16
         dataBuf = os_alloc(bufSize)
-        repeat i = 0 to dataLen - 1 {
-            os_write_byte(dataBuf, i, dataBytes[i])
+        i = 0
+        while i < dataLen {
+            os_write_byte(dataBuf, i, dataBytes[i] & 255)
+            i = i + 1
         }
 
         # dataLenBuf: DWORD* — input is plaintext len, output is cipher len
@@ -625,7 +891,8 @@ export model AES {
             os_free(dataLenBuf)
             os_call(_fCryptDestroyKey, "int", hKey)
             os_call(_fCryptReleaseContext, "int", hProv, 0)
-            throw "AES: " + (isEncrypt ? "Encrypt" : "Decrypt") + " failed"
+            when isEncrypt { throw CryptoError("AES: encryption failed") }
+            throw CryptoError("AES: decryption failed -- wrong key or iv, or the data is not valid CBC ciphertext")
         }
 
         outLen  = os_read_uint64(dataLenBuf, 0) & 4294967295
@@ -635,146 +902,425 @@ export model AES {
         os_free(dataLenBuf)
         os_call(_fCryptDestroyKey, "int", hKey)
         os_call(_fCryptReleaseContext, "int", hProv, 0)
-
-        when isEncrypt {
-            give Base64.encode(outBytes)
-        } other {
-            result = ""
-            get b in outBytes { result = result + chr(b) }
-            give result
-        }
+        give outBytes
     }
 }
 
 # ============================================================================
-# Base64 — unchanged from v1
+# AESGCM — authenticated encryption (AES-128/192/256 in Galois/Counter Mode)
+#
+# GCM encrypts AND produces a 16-byte tag over the ciphertext and any
+# associated data. Decryption checks the tag first and throws CryptoError if
+# anything -- the key, the nonce, the ciphertext, the associated data -- is
+# wrong or was changed. That is what CBC cannot do, and why this is the one to
+# use for new data.
+#
+# The one rule: NEVER reuse a nonce with the same key. seal() picks a random
+# 12-byte nonce for you each time, which is safe for up to ~2^32 messages per key.
+#
+#   key    = AESGCM.generateKey()
+#   sealed = AESGCM.seal(key, "attack at dawn")      -> Base64 text
+#   AESGCM.unseal(key, sealed)                       -> "attack at dawn"
+#
+# Backed by bcrypt.dll (Windows CNG).
+# ============================================================================
+_fBCryptSetProp    = os_get_func(__bcrypt, "BCryptSetProperty")
+_fBCryptGenKey     = os_get_func(__bcrypt, "BCryptGenerateSymmetricKey")
+_fBCryptDestroyKey = os_get_func(__bcrypt, "BCryptDestroyKey")
+_fBCryptEncrypt    = os_get_func(__bcrypt, "BCryptEncrypt")
+_fBCryptDecrypt    = os_get_func(__bcrypt, "BCryptDecrypt")
+
+# STATUS_AUTH_TAG_MISMATCH, as unsigned and as the signed int os_call returns.
+_STATUS_AUTH_TAG_MISMATCH = 3221266434
+_STATUS_AUTH_TAG_MISMATCH_SIGNED = -1073700862
+
+# BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO (x64 layout, 88 bytes).
+_GCM_INFO_SIZE = 88
+
+task _gcmFreeAll(pointers) {
+    get ptr in pointers {
+        try { os_free(ptr) } catch (inner) { }
+    }
+}
+
+# One GCM operation. Returns { "data": bytes, "tag": bytes }.
+task _gcmRun(key, nonce, input, aad, tagIn, isEncrypt) {
+    keyBytes = _checkAesKey(key, "AESGCM")
+    nonceBytes = _rawBytes(nonce)
+    when len(nonceBytes) != 12 {
+        throw CryptoError("AESGCM: nonce must be 12 bytes (got " + str(len(nonceBytes)) + ")")
+    }
+    aadBytes = []
+    when aad != nil { aadBytes = _rawBytes(aad) }
+    when not isEncrypt and len(tagIn) != 16 {
+        throw CryptoError("AESGCM: tag must be 16 bytes (got " + str(len(tagIn)) + ")")
+    }
+    when _fBCryptGenKey == 0 or typeOf(_fBCryptGenKey) == "nil" {
+        throw CryptoError("AESGCM: bcrypt.dll does not provide AES-GCM on this system")
+    }
+
+    inLen = len(input)
+    held = []
+    hAlg = 0
+    hKey = 0
+    result = nil
+    failure = nil
+    try {
+        algName = _wideString("AES")
+        push(held, algName)
+        hAlgBuf = os_alloc(8)
+        push(held, hAlgBuf)
+        os_write_uint64(hAlgBuf, 0, 0)
+        status = os_call(_fBCryptOpenAlg, "int", hAlgBuf, algName, 0, 0)
+        when status != 0 { throw CryptoError("AESGCM: cannot open the AES provider (status " + str(status) + ")") }
+        hAlg = os_read_int64(hAlgBuf, 0)
+
+        propName = _wideString("ChainingMode")
+        push(held, propName)
+        propValue = _wideString("ChainingModeGCM")
+        push(held, propValue)
+        // The value is the wide string INCLUDING its terminating NUL: (15 + 1) * 2 bytes.
+        status = os_call(_fBCryptSetProp, "int", hAlg, propName, propValue, 32, 0)
+        when status != 0 { throw CryptoError("AESGCM: cannot select GCM mode (status " + str(status) + ")") }
+
+        keyBuf = _bytesToBuffer(keyBytes)
+        push(held, keyBuf)
+        hKeyBuf = os_alloc(8)
+        push(held, hKeyBuf)
+        os_write_uint64(hKeyBuf, 0, 0)
+        status = os_call(_fBCryptGenKey, "int", hAlg, hKeyBuf, 0, 0, keyBuf, len(keyBytes), 0)
+        when status != 0 { throw CryptoError("AESGCM: cannot create the key (status " + str(status) + ")") }
+        hKey = os_read_int64(hKeyBuf, 0)
+
+        nonceBuf = _bytesToBuffer(nonceBytes)
+        push(held, nonceBuf)
+        aadBuf = _bytesToBuffer(aadBytes)
+        push(held, aadBuf)
+        tagBuf = os_alloc(16 + 8)
+        push(held, tagBuf)
+        i = 0
+        while i < 16 {
+            when isEncrypt { os_write_byte(tagBuf, i, 0) } other { os_write_byte(tagBuf, i, tagIn[i] & 255) }
+            i = i + 1
+        }
+        inBuf = _bytesToBuffer(input)
+        push(held, inBuf)
+        outBuf = os_alloc(inLen + 16)
+        push(held, outBuf)
+        resultLenBuf = os_alloc(8)
+        push(held, resultLenBuf)
+        os_write_uint64(resultLenBuf, 0, 0)
+
+        info = os_alloc(_GCM_INFO_SIZE)
+        push(held, info)
+        j = 0
+        while j < _GCM_INFO_SIZE {
+            os_write_byte(info, j, 0)
+            j = j + 1
+        }
+        os_write_uint32(info, 0, _GCM_INFO_SIZE)        # cbSize
+        os_write_uint32(info, 4, 1)                     # dwInfoVersion
+        os_write_uint64(info, 8, nonceBuf)              # pbNonce
+        os_write_uint32(info, 16, 12)                   # cbNonce
+        when len(aadBytes) > 0 {
+            os_write_uint64(info, 24, aadBuf)           # pbAuthData
+            os_write_uint32(info, 32, len(aadBytes))    # cbAuthData
+        }
+        os_write_uint64(info, 40, tagBuf)               # pbTag
+        os_write_uint32(info, 48, 16)                   # cbTag
+
+        when isEncrypt {
+            status = os_call(_fBCryptEncrypt, "int", hKey, inBuf, inLen, info, 0, 0, outBuf, inLen, resultLenBuf, 0)
+        } other {
+            status = os_call(_fBCryptDecrypt, "int", hKey, inBuf, inLen, info, 0, 0, outBuf, inLen, resultLenBuf, 0)
+        }
+        when status != 0 {
+            when not isEncrypt and (status == _STATUS_AUTH_TAG_MISMATCH or status == _STATUS_AUTH_TAG_MISMATCH_SIGNED) {
+                throw CryptoError("AESGCM: authentication failed -- wrong key, nonce or associated data, or the data was modified")
+            }
+            throw CryptoError("AESGCM: " + (isEncrypt ? "encryption" : "decryption") + " failed (status " + str(status) + ")")
+        }
+        result = { "data": _readBuffer(outBuf, inLen), "tag": _readBuffer(tagBuf, 16) }
+    }
+    catch (e) { failure = e }
+
+    when hKey != 0 { try { os_call(_fBCryptDestroyKey, "int", hKey) } catch (inner) { } }
+    when hAlg != 0 { try { os_call(_fBCryptCloseAlg, "int", hAlg, 0) } catch (inner) { } }
+    _gcmFreeAll(held)
+    when failure != nil { throw failure }
+    give result
+}
+
+export model AESGCM {
+    # A fresh random key of `bits` (128, 192 or 256) as a byte array.
+    static task generateKey(bits = 256) {
+        when bits != 128 and bits != 192 and bits != 256 {
+            throw CryptoError("AESGCM.generateKey: bits must be 128, 192 or 256 (got " + str(bits) + ")")
+        }
+        give SecureRandom.bytes(bits / 8)
+    }
+
+    # A fresh random 12-byte nonce.
+    static task generateNonce() { give SecureRandom.bytes(12) }
+
+    # Encrypt. `plaintext` is a string (UTF-8) or a byte array; `aad` is optional
+    # associated data that is authenticated but not encrypted (a header, a user
+    # id) and must be supplied again to decrypt.
+    # Returns { "ciphertext": bytes, "tag": bytes }.
+    static task encrypt(key, nonce, plaintext, aad = nil) {
+        r = _gcmRun(key, nonce, _rawBytes(plaintext), aad, nil, true)
+        give { "ciphertext": r["data"], "tag": r["tag"] }
+    }
+
+    # Decrypt and verify. Returns the plaintext BYTES, or throws CryptoError if
+    # the tag does not match.
+    static task decrypt(key, nonce, ciphertext, tag, aad = nil) {
+        r = _gcmRun(key, nonce, _rawBytes(ciphertext), aad, _rawBytes(tag), false)
+        give r["data"]
+    }
+
+    # decrypt(), returning the plaintext as a string (UTF-8).
+    static task decryptText(key, nonce, ciphertext, tag, aad = nil) {
+        give _bytesToText(AESGCM.decrypt(key, nonce, ciphertext, tag, aad))
+    }
+
+    # Encrypt with a random nonce and pack everything needed to decrypt into one
+    # Base64 string: nonce (12) ‖ ciphertext ‖ tag (16).
+    static task seal(key, plaintext, aad = nil) {
+        give Base64.encode(AESGCM.sealBytes(key, plaintext, aad))
+    }
+
+    # seal(), returning the packed bytes instead of Base64.
+    static task sealBytes(key, plaintext, aad = nil) {
+        nonce = SecureRandom.bytes(12)
+        r = AESGCM.encrypt(key, nonce, plaintext, aad)
+        packed = []
+        get b in nonce { push(packed, b) }
+        get b in r["ciphertext"] { push(packed, b) }
+        get b in r["tag"] { push(packed, b) }
+        give packed
+    }
+
+    # Reverse of seal(). Returns the plaintext string; throws CryptoError if the
+    # key is wrong or the data was modified.
+    static task unseal(key, sealed, aad = nil) {
+        give _bytesToText(AESGCM.unsealBytes(key, Base64.decodeToBytes(sealed), aad))
+    }
+
+    # Reverse of sealBytes(). Returns plaintext BYTES.
+    static task unsealBytes(key, packed, aad = nil) {
+        octets = _rawBytes(packed)
+        when len(octets) < 28 {
+            throw CryptoError("AESGCM: sealed data is too short (" + str(len(octets)) + " bytes; the minimum is 28)")
+        }
+        nonce = []
+        body = []
+        tag = []
+        total = len(octets)
+        i = 0
+        while i < total {
+            when i < 12 { push(nonce, octets[i]) }
+            other when i < total - 16 { push(body, octets[i]) }
+            other { push(tag, octets[i]) }
+            i = i + 1
+        }
+        give AESGCM.decrypt(key, nonce, body, tag, aad)
+    }
+}
+
+# ============================================================================
+# Base64 — standard (RFC 4648 §4) and URL-safe (§5) alphabets
+#
+# Text is encoded as its UTF-8 bytes; byte arrays are encoded as they are.
+# Decoding is strict: a character outside the alphabet throws CryptoError
+# instead of being silently read as zero.
 # ============================================================================
 export model Base64 {
     static chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    static urlChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
-    static task encode(input) {
-        isStr = type(input) == "string"
-        res   = ""
-        l     = len(input)
-        when l == 0 { give "" }
-
+    static task _encodeWith(octets, alphabet, pad) {
+        total = len(octets)
+        when total == 0 { give "" }
+        parts = []
         i = 0
-        while i < l - 2 {
-            b0 = 0  b1 = 0  b2 = 0
-            when isStr {
-                b0 = ord(substr(input, i,   1))
-                b1 = ord(substr(input, i+1, 1))
-                b2 = ord(substr(input, i+2, 1))
-            } other {
-                b0 = input[i]  b1 = input[i+1]  b2 = input[i+2]
-            }
-            n  = (b0 << 16) | (b1 << 8) | b2
-            res = res + substr(Base64.chars, (n >> 18) & 63, 1) +
-                        substr(Base64.chars, (n >> 12) & 63, 1) +
-                        substr(Base64.chars, (n >> 6)  & 63, 1) +
-                        substr(Base64.chars, n & 63, 1)
+        while i + 2 < total {
+            n = ((octets[i] & 255) << 16) | ((octets[i + 1] & 255) << 8) | (octets[i + 2] & 255)
+            push(parts, substr(alphabet, (n >> 18) & 63, 1) + substr(alphabet, (n >> 12) & 63, 1) +
+                        substr(alphabet, (n >> 6) & 63, 1) + substr(alphabet, n & 63, 1))
             i = i + 3
         }
-
-        rem = l - i
-        when rem == 1 {
-            b0 = 0
-            when isStr { b0 = ord(substr(input, i, 1)) } other { b0 = input[i] }
-            n  = b0 << 16
-            res = res + substr(Base64.chars, (n >> 18) & 63, 1) +
-                        substr(Base64.chars, (n >> 12) & 63, 1) + "=="
+        rest = total - i
+        when rest == 1 {
+            n = (octets[i] & 255) << 16
+            tailText = substr(alphabet, (n >> 18) & 63, 1) + substr(alphabet, (n >> 12) & 63, 1)
+            when pad { tailText = tailText + "==" }
+            push(parts, tailText)
         }
-        other when rem == 2 {
-            b0 = 0  b1 = 0
-            when isStr {
-                b0 = ord(substr(input, i,   1))
-                b1 = ord(substr(input, i+1, 1))
-            } other { b0 = input[i]  b1 = input[i+1] }
-            n  = (b0 << 16) | (b1 << 8)
-            res = res + substr(Base64.chars, (n >> 18) & 63, 1) +
-                        substr(Base64.chars, (n >> 12) & 63, 1) +
-                        substr(Base64.chars, (n >> 6)  & 63, 1) + "="
+        other when rest == 2 {
+            n = ((octets[i] & 255) << 16) | ((octets[i + 1] & 255) << 8)
+            tailText = substr(alphabet, (n >> 18) & 63, 1) + substr(alphabet, (n >> 12) & 63, 1) +
+                       substr(alphabet, (n >> 6) & 63, 1)
+            when pad { tailText = tailText + "=" }
+            push(parts, tailText)
         }
-        give res
+        give join(parts, "")
     }
 
+    # Standard Base64 with `=` padding. `input` is a string or a byte array.
+    static task encode(input) { give Base64._encodeWith(_rawBytes(input), Base64.chars, true) }
+
+    # URL-safe Base64 (`-` and `_`), no padding -- what JWTs, PKCE and most
+    # tokens in URLs use.
+    static task encodeUrl(input) { give Base64._encodeWith(_rawBytes(input), Base64.urlChars, false) }
+
+    # Decodes either alphabet, with or without padding, ignoring whitespace
+    # (so wrapped MIME-style Base64 works). Returns a byte array.
     static task decodeToBytes(encoded) {
-        l = len(encoded)
-        when l == 0 { give [] }
-
-        pad = 0
-        when substr(encoded, l-1, 1) == "=" { pad = pad + 1 }
-        when substr(encoded, l-2, 1) == "=" { pad = pad + 1 }
-
-        res   = []
-        i     = 0
-        limit = l
-        when pad > 0 { limit = l - 4 }
-
-        while i < limit {
-            n = (indexOf(Base64.chars, substr(encoded, i,   1)) << 18) |
-                (indexOf(Base64.chars, substr(encoded, i+1, 1)) << 12) |
-                (indexOf(Base64.chars, substr(encoded, i+2, 1)) <<  6) |
-                 indexOf(Base64.chars, substr(encoded, i+3, 1))
-            push(res, (n >> 16) & 255)
-            push(res, (n >>  8) & 255)
-            push(res, n & 255)
-            i = i + 4
+        text = str(encoded)
+        total = len(text)
+        values = []
+        seenPad = false
+        i = 0
+        while i < total {
+            c = substr(text, i, 1)
+            when c == "=" {
+                seenPad = true
+            }
+            other when c == " " or c == "\n" or c == "\r" or c == "\t" {
+            }
+            other {
+                when seenPad { throw CryptoError("Base64: data after the padding at position " + str(i)) }
+                v = indexOf(Base64.chars, c)
+                when c == "-" { v = 62 }
+                when c == "_" { v = 63 }
+                when v < 0 { throw CryptoError("Base64: invalid character '" + c + "' at position " + str(i)) }
+                push(values, v)
+            }
+            i = i + 1
         }
 
-        when pad > 0 {
-            i0 = indexOf(Base64.chars, substr(encoded, i,   1))  when i0 == -1 { i0 = 0 }
-            i1 = indexOf(Base64.chars, substr(encoded, i+1, 1))  when i1 == -1 { i1 = 0 }
-            i2 = indexOf(Base64.chars, substr(encoded, i+2, 1))  when i2 == -1 { i2 = 0 }
-            i3 = indexOf(Base64.chars, substr(encoded, i+3, 1))  when i3 == -1 { i3 = 0 }
-            n = (i0 << 18) | (i1 << 12) | (i2 << 6) | i3
+        count = len(values)
+        when count % 4 == 1 { throw CryptoError("Base64: truncated input (" + str(count) + " characters is not a valid length)") }
+
+        res = []
+        j = 0
+        while j + 3 < count {
+            n = (values[j] << 18) | (values[j + 1] << 12) | (values[j + 2] << 6) | values[j + 3]
             push(res, (n >> 16) & 255)
-            when pad < 2 { push(res, (n >> 8) & 255) }
+            push(res, (n >> 8) & 255)
+            push(res, n & 255)
+            j = j + 4
+        }
+        left = count - j
+        when left == 2 {
+            n = (values[j] << 18) | (values[j + 1] << 12)
+            push(res, (n >> 16) & 255)
+        }
+        other when left == 3 {
+            n = (values[j] << 18) | (values[j + 1] << 12) | (values[j + 2] << 6)
+            push(res, (n >> 16) & 255)
+            push(res, (n >> 8) & 255)
         }
         give res
     }
 
-    static task decode(encoded) {
-        bytes = Base64.decodeToBytes(encoded)
-        res = ""
-        get b in bytes { res = res + chr(b) }
-        give res
+    # Decodes to text, reading the bytes as UTF-8. For binary data use
+    # decodeToBytes().
+    static task decode(encoded) { give _bytesToText(Base64.decodeToBytes(encoded)) }
+
+    # Same as decode(); the name says which alphabet you expect.
+    static task decodeUrl(encoded) { give Base64.decode(encoded) }
+}
+
+# ============================================================================
+# Hex — lowercase hexadecimal
+# ============================================================================
+export model Hex {
+    # A string (as UTF-8) or byte array to hex.
+    static task encode(input) { give _toHex(_rawBytes(input)) }
+
+    # Hex (either case) to a byte array. Throws CryptoError on an odd length or
+    # a character that is not a hex digit.
+    static task decode(hex) {
+        text = str(hex)
+        when len(text) % 2 != 0 {
+            throw CryptoError("Hex: odd number of digits (" + str(len(text)) + ")")
+        }
+        when len(text) > 0 and re_test(text, "^[0-9a-fA-F]+$") == false {
+            throw CryptoError("Hex: contains a character that is not a hex digit")
+        }
+        give _hexToBytes(text)
+    }
+
+    # Hex to text, reading the bytes as UTF-8.
+    static task decodeText(hex) { give _bytesToText(Hex.decode(hex)) }
+}
+
+# ============================================================================
+# ConstantTime — comparisons that do not leak where two values differ
+#
+# `==` returns at the first difference, so the time it takes tells an attacker
+# how many leading characters of a guess were right. Compare MACs, tokens and
+# password hashes with this instead. (Best effort in an interpreted language:
+# there is no early exit and the loop always covers the longer input; a length
+# difference is not hidden.)
+# ============================================================================
+export model ConstantTime {
+    # a, b: strings (UTF-8) or byte arrays.
+    static task equals(a, b) {
+        x = _rawBytes(a)
+        y = _rawBytes(b)
+        la = len(x)
+        lb = len(y)
+        diff = la ^ lb
+        n = la
+        when lb > la { n = lb }
+        i = 0
+        while i < n {
+            xv = 0
+            yv = 0
+            when i < la { xv = x[i] }
+            when i < lb { yv = y[i] }
+            diff = diff | (xv ^ yv)
+            i = i + 1
+        }
+        give diff == 0
     }
 }
 
 # ============================================================================
-# RC4 — DEPRECATED. Use AES instead.
+# RC4 — DEPRECATED. Use AESGCM instead.
 # ============================================================================
 export model RC4 {
     hidden S
 
     init(key) {
+        keyBytes = _rawBytes(key)
+        keyLen = len(keyBytes)
+        when keyLen == 0 { throw CryptoError("RC4: key must not be empty") }
         self.S = []
         repeat i = 0 to 255 { push(self.S, i) }
         j = 0
-        keyLen = len(key)
         repeat i = 0 to 255 {
-            j = (j + self.S[i] + ord(substr(key, i % keyLen, 1))) % 256
+            j = (j + self.S[i] + keyBytes[i % keyLen]) % 256
             temp = self.S[i]  self.S[i] = self.S[j]  self.S[j] = temp
         }
     }
 
     task processBytes(input) {
-        res   = []
-        i     = 0
-        j     = 0
-        isStr = type(input) == "string"
-        l     = len(input)
+        data = _rawBytes(input)
+        l = len(data)
         when l == 0 { give [] }
-
+        res = []
+        i = 0
+        j = 0
         repeat k = 0 to l - 1 {
             i = (i + 1) % 256
             j = (j + self.S[i]) % 256
             temp = self.S[i]  self.S[i] = self.S[j]  self.S[j] = temp
             K = self.S[(self.S[i] + self.S[j]) % 256]
-            b = 0
-            when isStr { b = ord(substr(input, k, 1)) } other { b = input[k] }
-            push(res, b ^ K)
+            push(res, data[k] ^ K)
         }
         give res
     }
@@ -783,6 +1329,17 @@ export model RC4 {
 # ============================================================================
 # Crypto — Unified facade for common operations
 # ============================================================================
+
+# Password-based encryption format:  ezc1$<iterations>$<salt>$<sealed>
+#   salt    16 random bytes, URL-safe Base64
+#   sealed  nonce ‖ ciphertext ‖ tag, URL-safe Base64
+# The first three fields are bound to the ciphertext as AES-GCM associated
+# data, so changing the iteration count or the salt makes decryption fail
+# instead of silently deriving a different key.
+_CRYPTO_FORMAT = "ezc1"
+_CRYPTO_DEFAULT_ITERATIONS = 210000
+_CRYPTO_MAX_ITERATIONS = 10000000
+
 export model Crypto {
     # Hashing
     static task sha256(text)         { give Hash.sha256(text) }
@@ -792,32 +1349,87 @@ export model Crypto {
     # HMAC
     static task hmac(key, message)   { give HMAC.sha256(key, message) }
 
-    # AES-256-CBC
+    # ── encrypt a string with a password ─────────────────────────────────
+    #
+    # The one-call way to protect text: derives a 256-bit key from the password
+    # with PBKDF2-HMAC-SHA256 and a fresh random salt, then encrypts with
+    # AES-256-GCM under a fresh random nonce. The result is a single printable
+    # string, different every time, that only the same password can open.
+    #
+    #   token = Crypto.encrypt("correct horse", "my secret")
+    #   Crypto.decrypt("correct horse", token)     -> "my secret"
+    #
+    # decrypt() throws CryptoError for a wrong password or altered data.
+    static task encrypt(password, plaintext, iterations = 210000) {
+        when password == nil or len(_rawBytes(password)) == 0 {
+            throw CryptoError("Crypto.encrypt: password must not be empty")
+        }
+        when type(iterations) != "integer" or iterations < 1 or iterations > _CRYPTO_MAX_ITERATIONS {
+            throw CryptoError("Crypto.encrypt: iterations must be 1.." + str(_CRYPTO_MAX_ITERATIONS) + " (got " + str(iterations) + ")")
+        }
+        salt = SecureRandom.bytes(16)
+        key = PBKDF2.deriveBytes(password, salt, iterations, 32, "sha256")
+        header = _CRYPTO_FORMAT + "$" + str(iterations) + "$" + Base64.encodeUrl(salt)
+        sealed = AESGCM.sealBytes(key, plaintext, header)
+        give header + "$" + Base64.encodeUrl(sealed)
+    }
+
+    static task decrypt(password, token) {
+        when password == nil or len(_rawBytes(password)) == 0 {
+            throw CryptoError("Crypto.decrypt: password must not be empty")
+        }
+        parts = split(str(token), "$")
+        when len(parts) != 4 or parts[0] != _CRYPTO_FORMAT {
+            throw CryptoError("Crypto.decrypt: not a Crypto.encrypt() token")
+        }
+        when re_test(parts[1], "^[0-9]+$") == false {
+            throw CryptoError("Crypto.decrypt: the iteration count is not a number")
+        }
+        iterations = floor(num(parts[1]))
+        // The count comes from the token itself; cap it so a hostile token cannot
+        // make decryption run for hours.
+        when iterations < 1 or iterations > _CRYPTO_MAX_ITERATIONS {
+            throw CryptoError("Crypto.decrypt: the iteration count is out of range")
+        }
+        salt = Base64.decodeToBytes(parts[2])
+        key = PBKDF2.deriveBytes(password, salt, iterations, 32, "sha256")
+        header = parts[0] + "$" + parts[1] + "$" + parts[2]
+        give _bytesToText(AESGCM.unsealBytes(key, Base64.decodeToBytes(parts[3]), header))
+    }
+
+    # AES-CBC (no integrity check -- prefer encrypt()/AESGCM)
     static task aesEncrypt(key, iv, text) { give AES.encrypt(key, iv, text) }
     static task aesDecrypt(key, iv, b64)  { give AES.decrypt(key, iv, b64) }
 
-    # UUID v4
+    # Randomness
     static task uuid()               { give SecureRandom.uuid4() }
+    static task randomBytes(n)       { give SecureRandom.bytes(n) }
+    static task randomHex(n)         { give SecureRandom.hex(n) }
+    static task randomToken(n = 32)  { give SecureRandom.token(n) }
 
-    # Base64
+    # Comparison
+    static task equals(a, b)         { give ConstantTime.equals(a, b) }
+
+    # Encoding
     static task base64Encode(text)   { give Base64.encode(text) }
     static task base64Decode(text)   { give Base64.decode(text) }
+    static task base64UrlEncode(text) { give Base64.encodeUrl(text) }
+    static task base64UrlDecode(text) { give Base64.decode(text) }
+    static task hexEncode(input)     { give Hex.encode(input) }
+    static task hexDecode(hex)       { give Hex.decode(hex) }
 
     # RC4 — DEPRECATED
     static task rc4Encrypt(key, text) {
-        out "[WARN] ezcrypto: RC4 is broken and deprecated — use AES instead"
+        out "[WARN] ezcrypto: RC4 is broken and deprecated — use Crypto.encrypt instead"
         cipher = RC4(key)
         give Base64.encode(cipher.processBytes(text))
     }
     static task rc4Decrypt(key, b64) {
-        out "[WARN] ezcrypto: RC4 is broken and deprecated — use AES instead"
+        out "[WARN] ezcrypto: RC4 is broken and deprecated — use Crypto.decrypt instead"
         when len(b64) == 0 { give "" }
         cipher = RC4(key)
         raw    = Base64.decodeToBytes(b64)
         when len(raw) == 0 { give "" }
-        decBytes = cipher.processBytes(raw)
-        res = ""
-        get b in decBytes { res = res + chr(b) }
-        give res
+        give _bytesToText(cipher.processBytes(raw))
     }
 }

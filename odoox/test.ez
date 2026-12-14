@@ -1,5 +1,7 @@
-// odoox/test.ez — no live Odoo needed. Every request is answered by a fake
-// transport that inspects the JSON-RPC body and returns a canned response.
+// odoox/test.ez — no live Odoo needed. Every request goes through a fake
+// transport that records it in LOG and answers from BEHAVIOR.
+//
+//   ez test.ez        (from this directory; exits non-zero-looking output on FAIL)
 
 use "main.ez"
 
@@ -17,206 +19,698 @@ task check(label, condition) {
     }
 }
 
-task rpcResponse(result) {
-    give to_json({ "jsonrpc": "2.0", "id": 1, "result": result })
+// ── fake transport ──────────────────────────────────────────────────────────
+
+LOG = []
+BEHAVIOR = nil
+
+task rpcOk(result) {
+    give { "ok": true, "status": 200, "headers": "", "body": to_json({ "jsonrpc": "2.0", "id": 1, "result": result }) }
 }
 
-// ============================================================================
-out "=== domain building ==="
-// ============================================================================
-
-d1 = domainAnd([], parseCondition("id=87429"))
-check("AND single term", d1[0][0] == "id" and d1[0][1] == "=" and d1[0][2] == 87429)
-
-d2 = domainOr(d1, parseCondition("id=8129"))
-check("OR wraps with |", d2[0] == "|")
-check("OR keeps first term", d2[1][2] == 87429)
-check("OR appends second term", d2[2][2] == 8129)
-
-d3 = domainAnd(d2, parseCondition("active=true"))
-check("AND after OR appends at top level", len(d3) == 4 and d3[3][2] == true)
-
-check("string value quoted", parseCondition("name='Bob'")[2] == "Bob")
-check("string value double-quoted", parseCondition("name=\"Bob\"")[2] == "Bob")
-check("float value", parseCondition("price>=12.5")[2] == 12.5)
-check("negative int", parseCondition("balance<-5")[2] == -5)
-check(">= before >", parseCondition("age>=18")[1] == ">=")
-check("!= parses", parseCondition("state!='done'")[1] == "!=")
-
-// ============================================================================
-out "\n=== login + read, via a fake transport ==="
-// ============================================================================
-
-client = Odoo()
-client.url = "https://example.odoo.com"
-client.db = "example"
-client.email = "admin@example.com"
-client.pass = "secret"
-
-task mainTransport(request) {
-    body = parse_json(request["body"])
-    params = body["params"]
-    when params["service"] == "common" and params["method"] == "login" {
-        give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(7) }
-    }
-    when params["method"] == "search_read" {
-        rows = [{ "id": 87429, "name": "Alice" }, { "id": 8129, "name": "Bob" }]
-        give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(rows) }
-    }
-    when params["method"] == "search" {
-        give { "ok": true, "status": 200, "headers": "", "body": rpcResponse([87429]) }
-    }
-    when params["method"] == "write" {
-        give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(true) }
-    }
-    when params["method"] == "fields_get" {
-        info = { "name": { "type": "char", "string": "Name", "required": true } }
-        give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(info) }
-    }
-    give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(false) }
-}
-
-client.http = client.http.useTransport(mainTransport)
-
-session = client.login()
-check("login sets uid", session.odoo.uid == 7)
-
-rows = session.read("res.partner", ["name"])
-    .condition("id=87429")
-    .OR("id=8129")
-    .limit(10)
-    .exec()
-when rows
-{
-    check("read returns rows", len(rows) == 2)
-    check("read row shape", rows[0]["name"] == "Alice")
-}
-
-
-written = session.write("res.partner")
-    .value("name", "Updated")
-    .condition("id=87429")
-    .exec()
-check("write returns true", written == true)
-
-fields = session.inspect("res.partner")
-check("inspect returns field map", fields["name"]["type"] == "char")
-
-try {
-    session.write("res.partner").value("name", "x").exec()
-    check("write with no target throws", false)
-}
-catch (e) { check("write with no target throws", true) }
-
-try {
-    session.write("res.partner").condition("id=1").exec()
-    check("write with no value throws", false)
-}
-catch (e) { check("write with no value throws", true) }
-
-// ============================================================================
-out "\n=== a failed login ==="
-// ============================================================================
-
-badClient = Odoo()
-badClient.url = "https://example.odoo.com"
-badClient.db = "example"
-badClient.email = "wrong@example.com"
-badClient.pass = "wrong"
-
-task badTransport(request) {
-    give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(false) }
-}
-badClient.http = badClient.http.useTransport(badTransport)
-
-try {
-    badClient.login()
-    check("bad login throws", false)
-}
-catch (AuthenticationError e) { check("bad login throws AuthenticationError", true) }
-catch (e) { check("bad login throws AuthenticationError", false) }
-
-// ============================================================================
-out "\n=== an Odoo-side RPC error, classified by data.name ==="
-// ============================================================================
-
-errClient = Odoo()
-errClient.url = "https://example.odoo.com"
-errClient.db = "example"
-errClient.email = "admin@example.com"
-errClient.pass = "secret"
-
-task odooError(name, message) {
-    give to_json({
+task rpcFail(name, message) {
+    give { "ok": true, "status": 200, "headers": "", "body": to_json({
         "jsonrpc": "2.0", "id": 1,
         "error": { "code": 200, "message": "Odoo Server Error",
-                   "data": { "name": name, "message": message, "debug": "" } }
-    })
+                   "data": { "name": name, "message": message, "debug": "Traceback (most recent call last)..." } }
+    }) }
 }
 
-ERR_NEXT_NAME = "odoo.exceptions.AccessError"
-ERR_NEXT_MESSAGE = "You are not allowed to access 'Contact' (res.partner) records."
-
-task errTransport(request) {
-    body = parse_json(request["body"])
-    when body["params"]["method"] == "login" {
-        give { "ok": true, "status": 200, "headers": "", "body": rpcResponse(7) }
-    }
-    give { "ok": true, "status": 200, "headers": "", "body": odooError(ERR_NEXT_NAME, ERR_NEXT_MESSAGE) }
+task httpStatus(status, body) {
+    give { "ok": true, "status": status, "headers": "", "body": body }
 }
-errClient.http = errClient.http.useTransport(errTransport)
 
-errSession = errClient.login()
-
-try {
-    errSession.read("res.partner").exec()
-    check("AccessError classified", false)
+// The Odoo method a request is for, whichever transport carried it.
+task innerMethod(entry) {
+    params = entry["body"]["params"]
+    when has_key(params, "service") and params["service"] == "object" { give params["args"][4] }
+    give params["method"]
 }
+
+// kwargs of an execute_kw call
+task kwargsOf(entry) { give entry["body"]["params"]["args"][6] }
+// positional args of an execute_kw call
+task argsOf(entry) { give entry["body"]["params"]["args"][5] }
+
+task transport(request) {
+    entry = { "path": request["path"], "headers": request["headers"], "body": parse_json(request["body"]) }
+    push(LOG, entry)
+    h = BEHAVIOR
+    give h(entry)
+}
+
+task defaultBehavior(entry) {
+    m = innerMethod(entry)
+    when m == "login" { give rpcOk(7) }
+    when m == "version" { give rpcOk({ "server_version": "17.0" }) }
+    when m == "search_read" { give rpcOk([{ "id": 1, "name": "Alice" }, { "id": 2, "name": "Bob" }]) }
+    when m == "search" { give rpcOk([1, 2, 3]) }
+    when m == "search_count" { give rpcOk(5) }
+    when m == "write" { give rpcOk(true) }
+    when m == "create" { give rpcOk(42) }
+    when m == "unlink" { give rpcOk(true) }
+    when m == "fields_get" { give rpcOk({ "name": { "type": "char", "string": "Name", "required": true } }) }
+    when m == "read" { give rpcOk([{ "id": 7, "groups_id": [1, 2], "datas": "QUJD" }]) }
+    give rpcOk(false)
+}
+
+task newClient() {
+    BEHAVIOR = defaultBehavior
+    LOG = []
+    c = Odoo()
+    c.url = "https://example.odoo.com"
+    c.db = "example"
+    c.email = "admin@example.com"
+    c.pass = "secret"
+    c.withBackoff(0)
+    c.http = c.http.useTransport(transport)
+    give c
+}
+
+task newSession() {
+    c = newClient()
+    s = c.login()
+    LOG = []
+    give s
+}
+
+// ============================================================================
+out "=== condition parsing ==="
+// ============================================================================
+
+check("int", to_json(parseCondition("id=87429")) == to_json(["id", "=", 87429]))
+check("string value, single quotes", to_json(parseCondition("name='Bob'")) == to_json(["name", "=", "Bob"]))
+check("string value, double quotes", to_json(parseCondition("name=\"Bob\"")) == to_json(["name", "=", "Bob"]))
+check("float", parseCondition("price>=12.5")[2] == 12.5)
+check("negative int", parseCondition("balance<-5")[2] == -5)
+check(">= is not > then =", parseCondition("age>=18")[1] == ">=")
+check("!= parses", parseCondition("state!='done'")[1] == "!=")
+check("<> normalises to !=", parseCondition("state<>'done'")[1] == "!=")
+check("=? parses", parseCondition("parent_id=?5")[1] == "=?")
+check("true/false/nil", parseCondition("active=true")[2] == true and parseCondition("x=false")[2] == false and parseCondition("x=nil")[2] == nil)
+check("1.2.3 stays a string", parseCondition("version=1.2.3")[2] == "1.2.3")
+check("spaces around operator", to_json(parseCondition("  age  >=  18 ")) == to_json(["age", ">=", 18]))
+
+// the bug: an operator word inside the value must not be treated as the operator
+check("value containing ' in '", to_json(parseCondition("name='Cash in hand'")) == to_json(["name", "=", "Cash in hand"]))
+check("value containing ' like '", to_json(parseCondition("note='I like it'")) == to_json(["note", "=", "I like it"]))
+check("value containing '>='", to_json(parseCondition("name='a>=b'")) == to_json(["name", "=", "a>=b"]))
+check("value containing ' not in '", to_json(parseCondition("name='x not in y'")) == to_json(["name", "=", "x not in y"]))
+check("field containing 'in' is not an operator", parseCondition("average_in_stock=5")[0] == "average_in_stock")
+check("field 'income' is not an operator", to_json(parseCondition("income>5")) == to_json(["income", ">", 5]))
+
+check("in list", to_json(parseCondition("id in [1, 2, 3]")) == to_json(["id", "in", [1, 2, 3]]))
+check("in tuple", to_json(parseCondition("id in (1, 2)")) == to_json(["id", "in", [1, 2]]))
+check("in bare list", to_json(parseCondition("id in 1, 2, 3")) == to_json(["id", "in", [1, 2, 3]]))
+check("in single bare value", to_json(parseCondition("id in 87429")) == to_json(["id", "in", [87429]]))
+check("not in", to_json(parseCondition("name not in ['Acme', 'Beta']")) == to_json(["name", "not in", ["Acme", "Beta"]]))
+check("in list keeps commas inside quotes", to_json(parseCondition("name in ['a,b', 'c']")) == to_json(["name", "in", ["a,b", "c"]]))
+check("ilike", to_json(parseCondition("name ilike 'acme%'")) == to_json(["name", "ilike", "acme%"]))
+check("not ilike", parseCondition("name not ilike 'x'")[1] == "not ilike")
+check("=ilike", parseCondition("name =ilike 'x'")[1] == "=ilike")
+check("child_of", to_json(parseCondition("id child_of 5")) == to_json(["id", "child_of", [5]]))
+check("operator words are case-insensitive", parseCondition("id IN [1]")[1] == "in")
+
+task conditionFails(text) {
+    try { parseCondition(text) }
+    catch (ConditionError e) { give true }
+    catch (e) { give false }
+    give false
+}
+check("empty condition throws ConditionError", conditionFails(""))
+check("no operator throws ConditionError", conditionFails("justaword"))
+check("no field throws ConditionError", conditionFails("=5"))
+check("no value throws ConditionError", conditionFails("name="))
+check("non-string throws ConditionError", conditionFails(5))
+task emptyIsOdoox() {
+    try { parseCondition("") }
+    catch (OdooxError e) { give true }
+    give false
+}
+check("a ConditionError is also an OdooxError", emptyIsOdoox())
+
+check("structured field/op/value", to_json(buildTerm("name", "ilike", "a in b")) == to_json(["name", "ilike", "a in b"]))
+check("structured list op wraps a scalar", to_json(buildTerm("id", "in", 5)) == to_json(["id", "in", [5]]))
+check("structured triple", to_json(buildTerm(["id", ">", 3], nil, nil)) == to_json(["id", ">", 3]))
+check("structured value is never parsed", buildTerm("note", "=", "x=1 and y in z")[2] == "x=1 and y in z")
+try { buildTerm("id", "bogus", 1); check("unknown operator throws", false) }
+catch (ConditionError e) { check("unknown operator throws ConditionError", true) }
+try { buildTerm([1, 2], nil, nil); check("bad triple throws", false) }
+catch (ConditionError e) { check("bad triple throws ConditionError", true) }
+
+// ============================================================================
+out "\n=== domain building ==="
+// ============================================================================
+
+d1 = domainAnd([], 0, ["id", "=", 1])
+check("AND single term", len(d1["domain"]) == 1 and d1["count"] == 1)
+d2 = domainOr(d1["domain"], d1["count"], ["id", "=", 2])
+check("OR wraps with |", d2["domain"][0] == "|" and len(d2["domain"]) == 3 and d2["count"] == 1)
+d3 = domainAnd(d1["domain"], d1["count"], ["a", "=", 1])
+d4 = domainOr(d3["domain"], d3["count"], ["b", "=", 2])
+check("(a AND b) OR c wraps with & first", d4["domain"][0] == "|" and d4["domain"][1] == "&" and len(d4["domain"]) == 5)
+d5 = domainOr([], 0, ["a", "=", 1])
+check("OR on an empty domain is just the term", len(d5["domain"]) == 1 and d5["count"] == 1)
+
+s = newSession()
+q = s.read("res.partner").condition("a=1").condition("b=2").OR("c=3")
+check("chain a AND b OR c", q.domain[0] == "|" and q.domain[1] == "&" and q.domainCount == 1)
+q = s.read("res.partner").condition("a=1").OR("b=2").condition("c=3")
+check("chain (a OR b) AND c keeps the OR grouped", q.domain[0] == "|" and q.domainCount == 2 and len(q.domain) == 4)
+q = s.read("res.partner").condition("name", "ilike", "x").OR(["id", "=", 5])
+check("structured terms chain", q.domain[0] == "|" and q.domain[1][1] == "ilike" and q.domain[2][0] == "id")
+
+// ============================================================================
+out "\n=== login, read, write, inspect ==="
+// ============================================================================
+
+client = newClient()
+session = client.login()
+check("login sets uid", session.odoo.uid == 7)
+check("login hit the common service", LOG[0]["body"]["params"]["service"] == "common")
+check("login posts to /jsonrpc", LOG[0]["path"] == "/jsonrpc")
+
+rows = session.read("res.partner", ["name"]).condition("id=87429").OR("id=8129").limit(10).exec()
+check("read returns rows", len(rows) == 2 and rows[0]["name"] == "Alice")
+last = LOG[len(LOG) - 1]
+check("read is execute_kw search_read", innerMethod(last) == "search_read" and last["body"]["params"]["method"] == "execute_kw")
+check("read sends fields and limit", kwargsOf(last)["fields"][0] == "name" and kwargsOf(last)["limit"] == 10)
+check("searchRead is the same as read", len(session.searchRead("res.partner").exec()) == 2)
+
+check("write returns true", session.write("res.partner").value("name", "Updated").condition("id=87429").exec() == true)
+check("write searched first, then wrote", innerMethod(LOG[len(LOG) - 2]) == "search" and innerMethod(LOG[len(LOG) - 1]) == "write")
+check("inspect returns field map", session.inspect("res.partner")["name"]["type"] == "char")
+check("create returns the id", session.create("res.partner", { "name": "X" }) == 42)
+check("create accepts a list", session.create("res.partner", [{ "name": "A" }, { "name": "B" }]) == 42)
+check("unlink with ids", session.unlink("res.partner", [1]) == true)
+check("count", session.count("res.partner", "active=true") == 5)
+check("countQuery", session.countQuery("res.partner").condition("a=1").OR("b=2").exec() == 5)
+check("search returns ids", len(session.search("res.partner", "a=1")) == 3)
+check("version needs no login", newClient().version()["server_version"] == "17.0")
+check("odooxVersion", odooxVersion() == "0.2.0")
+
+// ============================================================================
+out "\n=== argument validation ==="
+// ============================================================================
+
+task throwsOdoox(fn) {
+    try { fn() }
+    catch (OdooxError e) { give true }
+    catch (e) { give false }
+    give false
+}
+task readNoTarget() { s.write("res.partner").value("name", "x").exec() }
+task writeNoValue() { s.write("res.partner").condition("id=1").exec() }
+task deleteNoTarget() { s.delete("res.partner").exec() }
+task badModel() { s.read("") }
+task badLimit() { s.read("res.partner").limit(0) }
+task badOffset() { s.read("res.partner").offset(-1) }
+task badFields() { s.read("res.partner", "name") }
+task badCtx() { s.withContext("lang") }
+task badCreate() { s.create("res.partner", "oops") }
+task emptyCreate() { s.create("res.partner", []) }
+task badCopy() { s.copy("res.partner", "x") }
+task badGroup() { s.addGroup({ "a": 1 }) }
+task badIds() { s.write("res.partner").ids("abc") }
+task badTimeout() { newClient().withTimeout(-5) }
+task badRetries() { newClient().withRetries(1.5) }
+task badBackoff() { newClient().withBackoff("x") }
+task allZero() { s.read("res.partner").all(0) }
+
+check("write with no target throws", throwsOdoox(readNoTarget))
+check("write with no value throws", throwsOdoox(writeNoValue))
+check("delete with no target throws", throwsOdoox(deleteNoTarget))
+check("empty model name throws", throwsOdoox(badModel))
+check("limit(0) throws", throwsOdoox(badLimit))
+check("negative offset throws", throwsOdoox(badOffset))
+check("fields must be a list", throwsOdoox(badFields))
+check("context must be a map", throwsOdoox(badCtx))
+check("create needs a map", throwsOdoox(badCreate))
+check("create rejects an empty list", throwsOdoox(emptyCreate))
+check("copy needs an int id", throwsOdoox(badCopy))
+check("group ids reject a map", throwsOdoox(badGroup))
+check("ids() rejects a non-numeric string", throwsOdoox(badIds))
+check("withTimeout rejects a negative", throwsOdoox(badTimeout))
+check("withRetries rejects a float", throwsOdoox(badRetries))
+check("withBackoff rejects a string", throwsOdoox(badBackoff))
+check("all(0) throws instead of looping forever", throwsOdoox(allZero))
+
+// missing credentials / url
+c = Odoo()
+try { c.login(); check("login without url throws", false) }
+catch (OdooxError e) { check("login without url throws OdooxError", true) }
+c.url = "https://example.odoo.com"
+try { c.login(); check("login without creds throws", false) }
+catch (AuthenticationError e) { check("login without creds throws AuthenticationError", true) }
+
+// https enforcement
+c = newClient()
+c.url = "http://odoo.internal.example.com"
+try { c.login(); check("plain http refused", false) }
+catch (OdooxError e) { check("plain http is refused", contains(e.message, "https://")) }
+c.allowInsecure()
+check("allowInsecure() lets http through", c.login().odoo.uid == 7)
+c = newClient()
+c.url = "http://localhost:8069"
+check("http://localhost is allowed", c.login().odoo.uid == 7)
+c = newClient()
+c.url = "ftp://example.com"
+try { c.login(); check("non-http url refused", false) }
+catch (OdooxError e) { check("non-http url is refused", true) }
+c = newClient()
+c.url = "https://example.odoo.com/"
+c.login()
+check("trailing slash stripped", LOG[0]["path"] == "/jsonrpc")
+
+// ============================================================================
+out "\n=== a failed login, and logging out ==="
+// ============================================================================
+
+task badLogin(entry) { give rpcOk(false) }
+c = newClient()
+BEHAVIOR = badLogin
+try { c.login(); check("bad login throws", false) }
+catch (AuthenticationError e) { check("bad login throws AuthenticationError", contains(e.message, "admin@example.com")) }
+
+s = newSession()
+s.logout()
+check("logout clears uid and password", s.odoo.uid == nil and s.odoo.pass == nil)
+try { s.read("res.partner").exec(); check("call after logout throws", false) }
+catch (AuthenticationError e) { check("call after logout throws AuthenticationError", true) }
+check("no request was sent after logout", len(LOG) == 0)
+
+// ============================================================================
+out "\n=== Odoo-side errors are classified ==="
+// ============================================================================
+
+ERR_NAME = nil
+ERR_MESSAGE = ""
+task odooError(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give rpcFail(ERR_NAME, ERR_MESSAGE)
+}
+
+errSession = newSession()
+BEHAVIOR = odooError
+
+ERR_NAME = "odoo.exceptions.AccessError"
+ERR_MESSAGE = "You are not allowed to access 'Contact' (res.partner) records."
+try { errSession.read("res.partner").exec(); check("AccessError", false) }
 catch (AccessDeniedError e) {
-    check("AccessError classified as AccessDeniedError", true)
-    check("AccessDeniedError carries the Odoo message", contains(e.message, "not allowed"))
-    check("AccessDeniedError carries the method", e.method == "execute_kw")
+    check("AccessError -> AccessDeniedError", true)
+    check("error carries the Odoo message", contains(e.message, "not allowed"))
+    check("error carries the rpc method", e.method == "execute_kw")
+    check("error carries the model", e.modelName == "res.partner")
+    check("error carries Odoo's exception name", e.odooException == "odoo.exceptions.AccessError")
+    check("error carries the server traceback", contains(e.debug, "Traceback"))
+    check("toString names the model and method", contains(e.toString(), "res.partner.execute_kw"))
 }
-catch (e) { check("AccessError classified as AccessDeniedError", false) }
+catch (e) { check("AccessError -> AccessDeniedError", false) }
 
-ERR_NEXT_NAME = "builtins.KeyError"
-ERR_NEXT_MESSAGE = "Object res.user doesn't exist"
-try {
-    errSession.read("res.user").exec()
-    check("missing model classified", false)
-}
-catch (ModelNotFoundError e) { check("missing model classified as ModelNotFoundError", true) }
-catch (e) { check("missing model classified as ModelNotFoundError", false) }
+ERR_NAME = "builtins.KeyError"
+ERR_MESSAGE = "Object res.user doesn't exist"
+try { errSession.read("res.user").exec(); check("missing model", false) }
+catch (ModelNotFoundError e) { check("missing model -> ModelNotFoundError", true) }
+catch (e) { check("missing model -> ModelNotFoundError", false) }
 
-ERR_NEXT_NAME = "odoo.exceptions.ValidationError"
-ERR_NEXT_MESSAGE = "Email is required."
-try {
-    errSession.write("res.partner").value("email", nil).condition("id=1").exec()
-    check("ValidationError classified", false)
-}
-catch (ValidationError e) { check("ValidationError classified as ValidationError", true) }
-catch (e) { check("ValidationError classified as ValidationError", false) }
+ERR_NAME = "odoo.exceptions.MissingError"
+ERR_MESSAGE = "Record does not exist or has been deleted."
+try { errSession.read("res.partner").exec(); check("MissingError", false) }
+catch (RecordNotFoundError e) { check("MissingError -> RecordNotFoundError", true) }
+catch (e) { check("MissingError -> RecordNotFoundError", false) }
 
-ERR_NEXT_NAME = nil
-ERR_NEXT_MESSAGE = "Something odoox has no special case for."
-try {
-    errSession.count("res.partner")
-    check("unclassified error falls back to RpcError", false)
-}
+ERR_NAME = "odoo.exceptions.ValidationError"
+ERR_MESSAGE = "Email is required."
+try { errSession.write("res.partner").value("email", nil).condition("id=1").exec(); check("ValidationError", false) }
+catch (ValidationError e) { check("ValidationError -> ValidationError", true) }
+catch (e) { check("ValidationError -> ValidationError", false) }
+
+ERR_NAME = "odoo.exceptions.UserError"
+ERR_MESSAGE = "You cannot do that."
+try { errSession.count("res.partner"); check("UserError", false) }
+catch (ValidationError e) { check("UserError -> ValidationError", true) }
+catch (e) { check("UserError -> ValidationError", false) }
+
+ERR_NAME = "psycopg2.IntegrityError"
+ERR_MESSAGE = "duplicate key value violates unique constraint"
+try { errSession.count("res.partner"); check("IntegrityError", false) }
+catch (ServerError e) { check("IntegrityError is NOT a ServerError (it is not retryable)", false) }
+catch (ValidationError e) { check("IntegrityError -> ValidationError", true) }
+catch (e) { check("IntegrityError -> ValidationError", false) }
+
+ERR_NAME = "odoo.http.SessionExpiredException"
+ERR_MESSAGE = "Session expired"
+try { errSession.count("res.partner"); check("expired session", false) }
+catch (AuthenticationError e) { check("expired session -> AuthenticationError", true) }
+catch (e) { check("expired session -> AuthenticationError", false) }
+
+ERR_NAME = nil
+ERR_MESSAGE = "Something odoox has no special case for."
+try { errSession.count("res.partner"); check("unclassified", false) }
 catch (RpcError e) { check("unclassified error falls back to RpcError", true) }
 catch (e) { check("unclassified error falls back to RpcError", false) }
 
-ERR_NEXT_NAME = "psycopg2.OperationalError"
-ERR_NEXT_MESSAGE = "connection to server at \"localhost\" (127.0.0.1), port 5434 failed: FATAL:  database \"10_07_202\" does not exist"
-try {
-    errClient.login()
-    check("bad db name classified", false)
-}
+ERR_NAME = "psycopg2.OperationalError"
+ERR_MESSAGE = "connection to server at \"localhost\" (127.0.0.1), port 5434 failed: FATAL:  database \"10_07_202\" does not exist"
+try { errSession.count("res.partner"); check("bad db name", false) }
 catch (ServerError e) {
-    check("psycopg2 error classified as ServerError", true)
+    check("psycopg2 OperationalError -> ServerError", true)
     check("ServerError hints at Odoo().db", contains(e.message, "Odoo().db"))
 }
-catch (e) { check("psycopg2 error classified as ServerError", false) }
+catch (e) { check("psycopg2 OperationalError -> ServerError", false) }
+
+// ============================================================================
+out "\n=== transport failures are typed ==="
+// ============================================================================
+
+task serviceDown(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give httpStatus(503, "upstream down")
+}
+task notFound(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give httpStatus(404, "no such page")
+}
+task htmlPage(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give httpStatus(200, "<html>sign in</html>")
+}
+task noResult(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give httpStatus(200, "{\"jsonrpc\": \"2.0\", \"id\": 1}")
+}
+task refused(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give { "ok": false, "status": 0, "headers": "", "body": "", "error": "connection refused" }
+}
+task errorBodyOn500(entry) {
+    when innerMethod(entry) == "login" { give rpcOk(7) }
+    give httpStatus(500, to_json({ "jsonrpc": "2.0", "id": 1, "error": { "code": 200, "message": "x", "data": { "name": "odoo.exceptions.AccessError", "message": "nope" } } }))
+}
+
+s = newSession()
+BEHAVIOR = serviceDown
+try { s.read("res.partner").exec(); check("503", false) }
+catch (HttpError e) {
+    check("503 -> HttpError", e.status == 503)
+    check("503 is retryable", e.retryable)
+    check("HttpError keeps the body", e.body == "upstream down")
+}
+catch (e) { check("503 -> HttpError", false) }
+
+BEHAVIOR = notFound
+try { s.read("res.partner").exec(); check("404", false) }
+catch (HttpError e) { check("404 -> HttpError, not retryable", e.status == 404 and not e.retryable) }
+catch (e) { check("404 -> HttpError", false) }
+
+BEHAVIOR = htmlPage
+try { s.read("res.partner").exec(); check("html", false) }
+catch (ProtocolError e) { check("non-JSON 200 -> ProtocolError", contains(e.message, "is the URL an Odoo server")) }
+catch (e) { check("non-JSON 200 -> ProtocolError", false) }
+
+BEHAVIOR = noResult
+try { s.read("res.partner").exec(); check("no result", false) }
+catch (ProtocolError e) { check("body with no result -> ProtocolError", true) }
+catch (e) { check("body with no result -> ProtocolError", false) }
+
+BEHAVIOR = refused
+try { s.read("res.partner").exec(); check("refused", false) }
+catch (TransportError e) {
+    check("connection failure -> TransportError", contains(e.message, "connection refused"))
+    check("TransportError keeps the cause", e.cause != nil)
+}
+catch (e) { check("connection failure -> TransportError", false) }
+
+BEHAVIOR = errorBodyOn500
+try { s.read("res.partner").exec(); check("error on 500", false) }
+catch (AccessDeniedError e) { check("JSON-RPC error body on a 500 is still classified", true) }
+catch (e) { check("JSON-RPC error body on a 500 is still classified", false) }
+
+task readIsOdoox() {
+    try { s.read("res.partner").exec() }
+    catch (OdooxError e) { give true }
+    give false
+}
+check("every transport error is an OdooxError", readIsOdoox())
+
+// ============================================================================
+out "\n=== retries ==="
+// ============================================================================
+
+// a read that fails twice with a ServerError, then recovers
+FLAKY = 0
+task flaky(entry) {
+    m = innerMethod(entry)
+    when m == "login" { give rpcOk(7) }
+    when m == "search_read" {
+        FLAKY = FLAKY + 1
+        when FLAKY < 3 { give rpcFail("psycopg2.OperationalError", "server closed the connection") }
+        give rpcOk([{ "id": 1 }])
+    }
+    give rpcOk(false)
+}
+
+s = newSession()
+BEHAVIOR = flaky
+FLAKY = 0
+try { s.read("res.partner").exec(); check("no retries configured", false) }
+catch (ServerError e) { check("withRetries not set -> one attempt, ServerError", FLAKY == 1) }
+
+s.odoo.withRetries(3)
+FLAKY = 0
+LOG = []
+rows = s.read("res.partner").exec()
+check("a read recovers after ServerErrors when retries are set", len(rows) == 1 and FLAKY == 3)
+
+// the original bug: retries never fired because the RPC method name ("execute_kw") was checked
+s = newSession()
+s.odoo.withRetries(3)
+BEHAVIOR = serviceDown
+LOG = []
+try { s.read("res.partner").exec() } catch (e) { }
+check("read with withRetries(3) on 503 makes 4 attempts", len(LOG) == 4)
+
+LOG = []
+try { s.count("res.partner") } catch (e) { }
+check("count is read-only so it is retried too", len(LOG) == 4)
+
+BEHAVIOR = refused
+LOG = []
+try { s.read("res.partner").exec() } catch (e) { }
+check("a connection failure is retried", len(LOG) == 4)
+
+BEHAVIOR = serviceDown
+LOG = []
+try { s.create("res.partner", { "name": "x" }) } catch (e) { }
+check("create is never retried", len(LOG) == 1)
+LOG = []
+try { s.write("res.partner").value("a", 1).ids([1]).exec() } catch (e) { }
+check("write is never retried", len(LOG) == 1)
+LOG = []
+try { s.unlink("res.partner", [1]) } catch (e) { }
+check("unlink is never retried", len(LOG) == 1)
+LOG = []
+try { s.call("res.partner", "search_read", [[]]) } catch (e) { }
+check("call() passthrough is never retried, even for a read-sounding name", len(LOG) == 1)
+
+ERR_NAME = "odoo.exceptions.AccessError"
+ERR_MESSAGE = "nope"
+BEHAVIOR = odooError
+LOG = []
+try { s.read("res.partner").exec() } catch (e) { }
+check("AccessDeniedError is not retried", len(LOG) == 1)
+ERR_NAME = "odoo.exceptions.ValidationError"
+LOG = []
+try { s.read("res.partner").exec() } catch (e) { }
+check("ValidationError is not retried", len(LOG) == 1)
+
+BEHAVIOR = notFound
+LOG = []
+try { s.read("res.partner").exec() } catch (e) { }
+check("a 404 is not retried", len(LOG) == 1)
+BEHAVIOR = htmlPage
+LOG = []
+try { s.read("res.partner").exec() } catch (e) { }
+check("a non-JSON answer is not retried", len(LOG) == 1)
+
+// login is read-only, so it is retried
+FLAKY_LOGIN = 0
+task flakyLogin(entry) {
+    FLAKY_LOGIN = FLAKY_LOGIN + 1
+    when FLAKY_LOGIN < 3 { give httpStatus(502, "bad gateway") }
+    give rpcOk(7)
+}
+c = newClient()
+c.withRetries(3)
+BEHAVIOR = flakyLogin
+check("login is retried on a flaky host", c.login().odoo.uid == 7 and FLAKY_LOGIN == 3)
+
+// ============================================================================
+out "\n=== ReadQuery ==="
+// ============================================================================
+
+s = newSession()
+s.read("res.partner").exec()
+check("default limit of 1000 applies", kwargsOf(LOG[len(LOG) - 1])["limit"] == 1000)
+s.read("res.partner").noLimit().exec()
+check("noLimit() sends no limit", not has_key(kwargsOf(LOG[len(LOG) - 1]), "limit"))
+s.read("res.partner").limit(5).offset(10).orderBy("name asc").exec()
+kw = kwargsOf(LOG[len(LOG) - 1])
+check("limit/offset/order are sent", kw["limit"] == 5 and kw["offset"] == 10 and kw["order"] == "name asc")
+s.read("res.partner").includeArchived().exec()
+check("includeArchived sets active_test", kwargsOf(LOG[len(LOG) - 1])["context"]["active_test"] == false)
+
+q = s.read("res.partner").limit(50).offset(3)
+q.first()
+check("first() asks for one row", kwargsOf(LOG[len(LOG) - 1])["limit"] == 1)
+check("first() does not change the query", q.limitCount == 50 and q.offsetCount == 3)
+check("count() uses search_count", q.count() == 5 and innerMethod(LOG[len(LOG) - 1]) == "search_count")
+
+// paging against 5 rows
+task paged(entry) {
+    m = innerMethod(entry)
+    when m == "login" { give rpcOk(7) }
+    when m == "search_read" {
+        kw = kwargsOf(entry)
+        out_rows = []
+        i = kw["offset"]
+        while i < 5 and len(out_rows) < kw["limit"] {
+            push(out_rows, { "id": i + 1 })
+            i = i + 1
+        }
+        give rpcOk(out_rows)
+    }
+    give rpcOk(false)
+}
+s = newSession()
+BEHAVIOR = paged
+q = s.read("res.partner").condition("active=true").limit(2)
+everything = q.all(2)
+check("all() returns every row across pages", len(everything) == 5 and everything[4]["id"] == 5)
+check("all() made 3 requests for 5 rows in pages of 2", len(LOG) == 3)
+check("all() orders by id when no order is set", kwargsOf(LOG[0])["order"] == "id asc")
+check("all() does not change the query", q.limitCount == 2 and q.unbounded == false and q.offsetCount == 0)
+LOG = []
+check("all() with an exact multiple ends on an empty page", len(s.read("res.partner").all(5)) == 5 and len(LOG) == 2)
+LOG = []
+s.read("res.partner").orderBy("name desc").all(3)
+check("all() keeps an explicit order", kwargsOf(LOG[0])["order"] == "name desc")
+
+// ============================================================================
+out "\n=== write/delete guards ==="
+// ============================================================================
+
+s = newSession()
+try { s.write("res.partner").value("a", 1).condition("id>0").maxRows(2).exec(); check("maxRows", false) }
+catch (TooManyRowsError e) {
+    check("write maxRows throws TooManyRowsError", e.count == 3 and e.limit == 2)
+    check("write maxRows wrote nothing", innerMethod(LOG[len(LOG) - 1]) == "search")
+}
+catch (e) { check("write maxRows throws TooManyRowsError", false) }
+
+LOG = []
+try { s.delete("res.partner").condition("id>0").maxRows(2).exec(); check("maxRows", false) }
+catch (TooManyRowsError e) { check("delete maxRows throws and deletes nothing", innerMethod(LOG[len(LOG) - 1]) == "search") }
+catch (e) { check("delete maxRows throws", false) }
+
+check("delete within maxRows goes through", s.delete("res.partner").condition("id>0").maxRows(3).exec() == true)
+check("delete by ids", s.delete("res.partner").ids([4, 5]).exec() == true)
+check("ids() accepts a bare id", s.write("res.partner").value("a", 1).ids(4).exec() == true)
+check("ids([]) matches nothing and returns false", s.delete("res.partner").ids([]).exec() == false)
+task idsOverMax() {
+    try { s.delete("res.partner").ids([1, 2, 3]).maxRows(2).exec() }
+    catch (TooManyRowsError e) { give true }
+    give false
+}
+check("maxRows applies to explicit ids too", idsOverMax())
+
+// ============================================================================
+out "\n=== groups ==="
+// ============================================================================
+
+s = newSession()
+s.addGroup(80)
+a = argsOf(LOG[len(LOG) - 1])
+check("addGroup uses link commands on the current user", a[0][0] == 7 and a[1]["groups_id"][0][0] == 4 and a[1]["groups_id"][0][1] == 80)
+s.addGroup("80")
+check("addGroup('80') is one id, not two characters", len(argsOf(LOG[len(LOG) - 1])[1]["groups_id"]) == 1 and argsOf(LOG[len(LOG) - 1])[1]["groups_id"][0][1] == 80)
+s.removeGroup([80, 12], 47)
+a = argsOf(LOG[len(LOG) - 1])
+check("removeGroup uses unlink commands on the given user", a[0][0] == 47 and len(a[1]["groups_id"]) == 2 and a[1]["groups_id"][0][0] == 3)
+s.setGroups([80, 12])
+check("setGroups replaces with command 6", argsOf(LOG[len(LOG) - 1])[1]["groups_id"][0][0] == 6)
+check("getGroups returns raw ids", len(s.getGroups()) == 2)
+s.getGroupDetails()
+check("getGroupDetails searches res.groups", LOG[len(LOG) - 1]["body"]["params"]["args"][3] == "res.groups")
+
+// ============================================================================
+out "\n=== context ==="
+// ============================================================================
+
+s = newSession()
+s.withContext({ "lang": "en_US", "tz": "UTC" })
+s.read("res.partner").withContext({ "lang": "fr_FR" }).exec()
+ctx = kwargsOf(LOG[len(LOG) - 1])["context"]
+check("per-query context wins over the session's", ctx["lang"] == "fr_FR" and ctx["tz"] == "UTC")
+s.count("res.partner")
+check("session context applies to every call", kwargsOf(LOG[len(LOG) - 1])["context"]["lang"] == "en_US")
+
+// ============================================================================
+out "\n=== web-session mode ==="
+// ============================================================================
+
+task webBehavior(entry) {
+    when entry["path"] == "/web/session/authenticate" {
+        give { "ok": true, "status": 200,
+               "headers": "HTTP/1.1 200 OK\r\nSet-Cookie: session_id=abc123; Path=/; HttpOnly",
+               "body": to_json({ "jsonrpc": "2.0", "id": 1, "result": { "uid": 9 } }) }
+    }
+    when entry["path"] == "/jsonrpc" { give rpcOk(7) }
+    give rpcOk([{ "id": 1 }])
+}
+
+c = newClient()
+BEHAVIOR = webBehavior
+ws = c.loginWeb()
+check("loginWeb sets uid and cookie", c.uid == 9 and c.cookie == "session_id=abc123" and c.web)
+LOG = []
+ws.read("res.partner").exec()
+check("web calls go to /web/dataset/call_kw", LOG[0]["path"] == "/web/dataset/call_kw/res.partner/search_read")
+check("web calls carry the session cookie", contains(LOG[0]["headers"], "session_id=abc123"))
+check("web calls do not resend the password", not contains(to_json(LOG[0]["body"]), "secret"))
+LOG = []
+ws.logout()
+check("web logout asks Odoo to destroy the session", LOG[0]["path"] == "/web/session/destroy")
+check("web logout clears the cookie", c.cookie == nil and not c.web and c.uid == nil)
+
+// login() after loginWeb() must go back to /jsonrpc and not keep using the old cookie
+c = newClient()
+BEHAVIOR = webBehavior
+c.loginWeb()
+c.login()
+check("login() after loginWeb() resets web mode", not c.web and c.cookie == nil)
+LOG = []
+c.login().read("res.partner").exec()
+check("...and subsequent calls use /jsonrpc", LOG[len(LOG) - 1]["path"] == "/jsonrpc")
+
+task webNoCookie(entry) {
+    give { "ok": true, "status": 200, "headers": "", "body": to_json({ "jsonrpc": "2.0", "id": 1, "result": { "uid": 9 } }) }
+}
+c = newClient()
+BEHAVIOR = webNoCookie
+try { c.loginWeb(); check("no cookie", false) }
+catch (ProtocolError e) { check("web login with no cookie -> ProtocolError", contains(e.message, "session_id")) }
+catch (e) { check("web login with no cookie -> ProtocolError", false) }
+
+task webBadLogin(entry) {
+    give rpcOk({ "uid": false })
+}
+c = newClient()
+BEHAVIOR = webBadLogin
+try { c.loginWeb(); check("bad web login", false) }
+catch (AuthenticationError e) { check("bad web login -> AuthenticationError", true) }
+catch (e) { check("bad web login -> AuthenticationError", false) }
 
 // ============================================================================
 out "\n" + str(passCount) + " passed, " + str(failCount) + " failed"
+// ============================================================================

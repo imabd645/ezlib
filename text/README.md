@@ -22,19 +22,16 @@ No dependencies.
 
 ## Why
 
-EZ strings are UTF-8 and `len()` counts bytes:
+EZ strings are UTF-8 and `len()`, `substr()` and `indexOf()` count characters, so
+`len("café")` is `4` and `len("日本語")` is `3`. The functions here build on that:
+every one that talks about a length, a width or a position means characters, and
+they handle the cases that are still easy to get wrong — padding a table column,
+truncating on a character boundary with an ellipsis, wrapping, reversing, folding
+accents out of a slug (`"Crème Brûlée"` → `"creme-brulee"`).
 
-```ez
-len("café")        # 5
-charCount("café")  # 4
-len("日本語")       # 9
-charCount("日本語")  # 3
-```
-
-That is the right answer for a buffer and the wrong one for anything a person
-reads. `substr(name, 0, 10)` cuts a character in half; `padEnd` misaligns a
-table column; reversing a string shreds it. Every function here that talks
-about a length, a width or a position means characters.
+> Older releases of EZ counted **bytes** in `len()`, and this package carried its own
+> byte-walking helpers for that. They now follow the language: `charCount(s)` is
+> `len(s)`, and `chars(s)` / `charSlice(s, start, count)` are plain character loops.
 
 ## Slugs
 

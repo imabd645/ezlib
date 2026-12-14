@@ -1,7 +1,7 @@
 {
   "name": "crypto",
-  "version": "1.0.3",
-  "description": "AES-256 Encryption, SHA Hashing, and Base64 bindings for EZ Language",
+  "version": "1.1.0",
+  "description": "Cryptographic primitives for EZ: secure random, hashing, HMAC, HKDF, PBKDF2, AES-GCM/CBC, Base64/Hex",
   "author": "Abdullah Masood",
   "main": "main.ez",
   "dependencies": {}

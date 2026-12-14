@@ -1,6 +1,6 @@
 # web — Web Framework for EZ
 
-> **Version:** 2.0.2  
+> **Version:** 1.1.0  
 > **Import:** `use "web"`  
 > **File:** `C:\ezlib\web\main.ez`  
 > **Requires:** `kernel32.dll`, `ws2_32.dll`, `msvcrt.dll`, and the bundled `dlls/http_accel.dll` + `dlls/web_accel.dll`
@@ -9,9 +9,9 @@
 
 ## Overview
 
-`web` is a full-featured, Flask-inspired web framework for EZ built entirely on raw Windows Sockets (Winsock2) via FFI. It provides:
+`web` is a full-featured, Flask-inspired web framework for EZ. Its HTTP server runs in a bundled native C++ accelerator (`dlls/http_accel.dll`, Winsock2) and its template engine in `dlls/web_accel.dll`. It provides:
 
-- **Route registration** for GET, POST, PUT, DELETE
+- **Route registration** for GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS
 - **Dynamic URL parameters** (`<param>` syntax)
 - **Query string** and **form body** parsing
 - **Cookie and session management**
@@ -496,7 +496,7 @@ app.get("/dashboard", |req| {
 })
 
 app.get("/logout", |req| {
-    req["session"] = {}
+    clear_session(req)          # deletes the server-side record and expires the cookie
     give redirect("/login")
 })
 
@@ -703,7 +703,7 @@ Any header whose value is an array is emitted once per element.
 
 | Key | Meaning |
 |---|---|
-| `filename` | Client-supplied name |
+| `filename` | Client-supplied name with any directory part stripped |
 | `contentType` | Part's Content-Type |
 | `size` | Byte length |
 | `content` | Raw content |
@@ -797,7 +797,7 @@ app.run(8080)
 - `.svg` → `image/svg+xml`
 - Other → `application/octet-stream`
 
-**Security:** Directory traversal (`..`) in file names is blocked with a 403 response, as are path separators (`/`, `\`, `:`) — the `<file>` segment is percent-decoded after routing, so `%2F` would otherwise arrive here as a separator.
+Subdirectories are supported (`/static/css/app.css`). **Security:** Directory traversal segments (`..`, `.`), empty segments, backslashes, colons and NUL bytes are rejected with 403 — the path is percent-decoded after routing, so `%2F`, `%2e%2e` and `%5C` are checked after decoding. Symlinks inside the folder are not checked; only serve static files from trusted directories.
 
 ### Caching
 
@@ -812,7 +812,9 @@ app.static_cache_max = 128    # max files held in the in-memory cache (default 1
 
 The in-memory cache is keyed on the ETag, so editing a file on disk invalidates
 its entry and the next request re-reads it. The cache is capped at
-`static_cache_max` entries so a large directory cannot pin unbounded memory.
+`static_cache_max` entries and text files larger than
+`static_cache_max_file_bytes` (default 1 MB) are not cached, so a large directory
+cannot pin unbounded memory. `If-None-Match` accepts `*` and comma-separated lists.
 
 ---
 
@@ -1148,7 +1150,16 @@ when the session ends; pass `0` for a pure session cookie with no expiry attribu
 `MemorySessionStore` expires on access *and* sweeps the whole table on a timer, so
 abandoned sessions — the common case — are reclaimed rather than accumulating for the
 life of the process. `FileSessionStore` keys expiry off each file's mtime, so the
-on-disk format is unchanged and existing session files stay readable.
+on-disk format is unchanged and existing session files stay readable. Session ids are
+validated to safe characters (rejecting path traversal), and `set()` writes a temp file
+then renames it over the target so a concurrent reader never sees a half-written JSON
+file.
+
+Logging out with `clear_session(req)` (or setting `req["session"] = {}`) deletes the
+server-side record and sends an expired `ez_session` cookie. Set
+`app.sessionCookieSecure = true` to add `; Secure` to the session cookie (do this behind
+TLS). `regenerate_session(req)` retires the old id, issues a new one, and keeps any
+application cookies the handler set.
 
 ### Binary Files
 Binary responses must go through `send_file(path)` (or `serve_static`, which routes
@@ -1158,8 +1169,12 @@ truncated at its first NUL byte, because the response is handed to the FFI as a 
 ### Template Rendering Performance
 The template engine is an interpreter scanning character-by-character. Deeply nested templates or very large templates may be slow. For performance-sensitive pages, pre-render to a string.
 
-A template named by `{% extends %}` is cached in memory across renders, keyed on its
-mtime, so editing a base template takes effect on the next request without a restart.
+A template named by `{% extends %}` is cached in memory across renders (capped at 256
+entries), keyed on its mtime and size, so editing a base template takes effect on the
+next request without a restart. Inheritance chains up to 8 levels
+(child → parent → base). Template `{{ }}` output escapes `< > & " '` by default;
+`| safe` disables escaping. The JSON context parser supports `\uXXXX` escapes
+(including surrogate pairs).
 
 ### Template Includes
 `{% include %}` is bounded at `MAX_INCLUDE_DEPTH` (32) nested levels. Unlike `{% if %}`,
@@ -1174,13 +1189,20 @@ Include and `extends` paths are resolved relative to the template's base directo
 templates whose text comes from user input.
 
 ### Static File Security
-`serve_static()` blocks filenames containing `..` to prevent directory traversal. However, it does not check for symlinks. Only serve static files from trusted directories.
+`serve_static()` rejects `..`/`.` segments (including percent-encoded forms), backslashes, colons and NUL bytes with 403. Symlinks inside the served folder are not checked. Only serve static files from trusted directories.
 
-### Windows Sockets (Winsock2)
-`web` uses `WSAStartup(514)` which requests Winsock 2.2 (`514 = 0x0202`). This is always available on modern Windows. The listening socket is on `0.0.0.0` (all interfaces).
+### HTTP Protocol Notes
+- The native server listens on `0.0.0.0` (all interfaces) and speaks HTTP/1.1 without TLS; put a TLS-terminating reverse proxy in front for HTTPS.
+- Request bodies are read by `Content-Length` (max 32 MB). `Transfer-Encoding: chunked` requests are rejected with `501 Not Implemented` rather than risking keep-alive desynchronisation. Responses can be streamed with `stream_begin`/`stream_write`/`stream_end` (chunked).
+- `HEAD` (explicit or auto-answered from `GET`) never sends a body, including `send_file` and static files; `Content-Length` describes what `GET` would return.
+- All response/stream/multipart sizes use byte lengths (UTF-8/non-ASCII bodies are never truncated). Header values are stripped of CR/LF/NUL, and cookie names/values cannot inject attributes.
+- `after()` hooks, session cookies and `useSecurityHeaders()` apply to normal responses, `send_file`/static responses, middleware short-circuits and streaming responses (stream headers are finalised in `stream_begin`).
+- `test_request()` handles query strings in the path, trailing-slash redirects, custom error-handler headers and exceptions (via `on_500`), and matches the live pipeline.
 
 ### Template `{% for %}` Scope
-The `ctx` dictionary is mutated when iterating in `{% for item in items %}` — it sets `ctx[iterVar] = item` for each iteration. This means the last iterated value remains in `ctx` after the loop.
+The template engine renders each iteration with a copy of the context (the typed `ctx`
+dictionary passed by the caller is not mutated). The loop variable is visible only
+inside the loop body.
 
 ---
 

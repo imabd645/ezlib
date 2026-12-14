@@ -181,6 +181,12 @@
       "installDir": "migrate",
       "direct": true
     },
+    "net": {
+      "version": "1.0.1",
+      "sha256": "0d0400127081f5deb98916c265378083be3c351f0063fadf0f6bfac906ed1038",
+      "installDir": "net",
+      "direct": true
+    },
     "oauth": {
       "version": "1.0.0",
       "sha256": "47b44119b1be128c24d9db8cbab2fc5acc86197fd21ee8e85bbdb4938426ee50",
@@ -356,8 +362,8 @@
       "direct": true
     },
     "web": {
-      "version": "1.0.0",
-      "sha256": "8a04187f5dd7d455e250e04fb5446b6a414b9015796a0274561e272e8e7cfe92",
+      "version": "1.1.0",
+      "sha256": "d22bb3a3b25054689a666f8da449fa5c7f42c40826a85b524f20d7376c11cd0b",
       "installDir": "web",
       "direct": true
     },

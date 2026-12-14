@@ -74,7 +74,7 @@ export task username() {
 }
 
 export task platform() {
-    give "windows"
+    give get_os()
 }
 
 export task battery() {

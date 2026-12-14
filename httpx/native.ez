@@ -79,13 +79,29 @@ task lastError() {
 task wide(text) {
     body = str(text)
     total = len(body)
-    buf = os_alloc((total + 1) * 2)
+    // Room for the worst case: every character outside the BMP takes two UTF-16
+    // code units (a surrogate pair), so one character can need 4 bytes.
+    buf = os_alloc(total * 4 + 2)
     index = 0
     repeat i = 0 to total - 1 {
         code = ord(substr(body, i, 1))
-        os_write_byte(buf, index, code % 256)
-        os_write_byte(buf, index + 1, floor(code / 256) % 256)
-        index = index + 2
+        when code >= 65536 {
+            // Characters above U+FFFF (emoji, rare CJK) cannot fit one 16-bit
+            // unit; they were truncated to garbage before.
+            offset = code - 65536
+            high = 55296 + floor(offset / 1024)
+            low = 56320 + offset % 1024
+            os_write_byte(buf, index, high % 256)
+            os_write_byte(buf, index + 1, floor(high / 256))
+            os_write_byte(buf, index + 2, low % 256)
+            os_write_byte(buf, index + 3, floor(low / 256))
+            index = index + 4
+        }
+        other {
+            os_write_byte(buf, index, code % 256)
+            os_write_byte(buf, index + 1, floor(code / 256) % 256)
+            index = index + 2
+        }
     }
     os_write_byte(buf, index, 0)
     os_write_byte(buf, index + 1, 0)
@@ -114,17 +130,10 @@ task fromWide(ptr, byteLength) {
     give result
 }
 
-task encodeUtf8(code) {
-    when code < 128 { give chr(code) }
-    when code < 2048 {
-        give chr(192 + floor(code / 64)) + chr(128 + code % 64)
-    }
-    when code < 65536 {
-        give chr(224 + floor(code / 4096)) + chr(128 + floor(code / 64) % 64) + chr(128 + code % 64)
-    }
-    give chr(240 + floor(code / 262144)) + chr(128 + floor(code / 4096) % 64) +
-         chr(128 + floor(code / 64) % 64) + chr(128 + code % 64)
-}
+// A code point as an EZ string. Strings are character-addressed UTF-8, so chr()
+// takes the code point itself; the old version assembled the UTF-8 bytes by hand
+// with chr(), which now produces a different (wrong) character for each byte.
+task encodeUtf8(code) { give chr(code) }
 
 task freeAll(pointers) {
     get p in pointers {

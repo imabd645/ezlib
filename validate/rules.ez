@@ -9,8 +9,21 @@
 # re_test takes the subject first and the pattern second.
 EMAIL_PATTERN = "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$"
 URL_PATTERN = "^https?://[^\\s/$.?#].[^\\s]*$"
-SLUG_PATTERN = "^[a-z0-9]+(-[a-z0-9]+)*$"
+# A slug is lowercase letters and digits joined by single hyphens. The obvious
+# regex, ^[a-z0-9]+(-[a-z0-9]+)*$, has a nested quantifier, which the regex
+# engine's ReDoS protection rejects outright; so the character set is checked
+# by a flat pattern and the hyphen placement by valIsSlug() below.
+SLUG_PATTERN = "^[a-z0-9-]+$"
 UUID_PATTERN = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+
+// Lowercase letters/digits and single hyphens, no leading or trailing hyphen.
+task valIsSlug(text) {
+    when len(text) == 0 { give false }
+    when re_test(text, SLUG_PATTERN) == false { give false }
+    when startsWith(text, "-") or endsWith(text, "-") { give false }
+    when contains(text, "--") { give false }
+    give true
+}
 
 export task valSizeOf(value) {
     t = typeOf(value)
@@ -88,7 +101,7 @@ export task valApplyRule(rule, value) {
         give nil
     }
     when name == "slug" {
-        when re_test(str(value), SLUG_PATTERN) == false {
+        when not valIsSlug(str(value)) {
             give "must be lowercase words separated by single hyphens"
         }
         give nil

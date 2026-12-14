@@ -10,9 +10,8 @@
 //   similarity("kitten", "sitting")   -> 0.571…
 //
 // Everything that talks about a length or a position means CHARACTERS, not
-// bytes. EZ's `len()` counts bytes, so `substr(name, 0, 10)` on a name with an
-// accent in it cuts a character in half; that class of bug is why this package
-// exists rather than everyone writing these six functions again.
+// bytes. (EZ's `len()` and `substr()` count characters too, so this holds
+// whether or not the string is ASCII.)
 // ============================================================================
 
 use "text/unicode.ez"
@@ -408,7 +407,7 @@ export task maskEmail(address) {
     name = substr(body, 0, at)
     domain = substr(body, at, len(body) - at)
     when charCount(name) <= 1 { give repeatText("*", charCount(name)) + domain }
-    give `{charAt(name, 0)}{repeatText("*", charCount(name) - 3)}{name[len(name)-1]}{name[len(name)-2]}{domain}`
+    give charAt(name, 0) + repeatText("*", charCount(name) - 1) + domain
 }
 
 export task initials(name, limit = 2) {

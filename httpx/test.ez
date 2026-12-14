@@ -314,7 +314,7 @@ other {
     check("and it is gzip", ord(substr(tarball.body, 0, 1)), 31)
     check("with the second magic byte", ord(substr(tarball.body, 1, 1)), 139)
     tarball.save("httpx_binary_check.tmp")
-    check("the saved file is the same length", len(readFile("httpx_binary_check.tmp")), 7532)
+    check("the saved file is the same length", File.size("httpx_binary_check.tmp"), 7532)
     File.remove("httpx_binary_check.tmp")
 
     # A host that cannot resolve must fail with something readable.

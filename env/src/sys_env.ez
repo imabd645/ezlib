@@ -36,7 +36,7 @@ export model SysEnv {
                     when libc != nil and libc != 0 {
                         SysEnv._fGetEnv = os_get_func(libc, "getenv")
                         SysEnv._fSetEnv = os_get_func(libc, "setenv")
-                        break
+                        escape
                     }
                 } catch e {}
             }

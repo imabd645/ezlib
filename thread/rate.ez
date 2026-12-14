@@ -53,15 +53,16 @@ export task debounce(fn, waitMs) {
 // number of distinct arguments. Do not point it at unbounded input.
 export task memoize(fn) {
     cache = {}
-    give | arg | {
-        key = str(arg)
+    task wrapper(...args) {
+        key = str(args)
         when has_key(cache, key) {
             give cache[key]
         }
-        r = fn(arg)
+        r = fn(...args)
         cache[key] = r
         give r
     }
+    give wrapper
 }
 
 // Calls fn() no more than `limit` times per `windowMs`, blocking rather than

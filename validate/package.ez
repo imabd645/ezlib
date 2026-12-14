@@ -1,6 +1,6 @@
 {
   "name": "validate",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Schema validation for EZ. Chainable rules for strings, numbers, lists and objects, with coercion and every error reported at once.",
   "author": "Abdullah Masood",
   "main": "main.ez",

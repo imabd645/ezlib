@@ -1,19 +1,19 @@
 # ============================================================================
-# text/unicode.ez — counting characters instead of bytes
+# text/unicode.ez — character-based helpers
 #
-# EZ strings are UTF-8 and `len()` counts BYTES. That is the right answer for a
-# buffer and the wrong one for anything a person will read:
+# EZ strings are UTF-8 text addressed by CHARACTER: len(), substr(), indexOf(),
+# ord() and chr() all work in characters (code points), so
 #
-#   len("café")   -> 5     charCount("café")   -> 4
-#   len("日本")   -> 6     charCount("日本")   -> 2
+#   len("café")   -> 4      len("日本") -> 2      ord("é") -> 233
 #
-# Every function in this package that talks about a length, a width or a
-# position means characters, and goes through here to get them. Padding a table
-# column or truncating a name with `len()` misaligns the moment anyone types an
-# accent.
+# This file used to walk the string byte by byte, treating ord() as a UTF-8 lead
+# byte. That was right when len() counted bytes; now that it counts characters it
+# split every non-ASCII string into garbage ("café" became "caf" plus a stray
+# character), so the helpers below are plain character loops.
 # ============================================================================
 
-# How many bytes the character starting with this byte occupies.
+# How many bytes a UTF-8 character occupies, given its LEAD BYTE (0-255). Kept
+# for callers that inspect raw byte data; the functions below do not use it.
 export task charWidth(leadByte) {
     when leadByte < 128 { give 1 }
     when leadByte < 192 { give 1 }
@@ -29,26 +29,23 @@ export task chars(text) {
     result = []
     i = 0
     while i < total {
-        size = charWidth(ord(substr(body, i, 1)))
-        when i + size > total { size = 1 }
-        push(result, substr(body, i, size))
-        i = i + size
+        push(result, substr(body, i, 1))
+        i = i + 1
     }
     give result
 }
 
-export task charCount(text) { give len(chars(text)) }
+export task charCount(text) { give len(str(text)) }
 
-# Characters `start` through `start + count`, counted in characters.
+# Characters `start` through `start + count - 1`; clamped to the string.
 export task charSlice(text, start, count) {
-    letters = chars(text)
-    result = ""
+    body = str(text)
     at = start
     when at < 0 { at = 0 }
     limit = at + count
-    when limit > len(letters) { limit = len(letters) }
-    repeat i = at to limit - 1 { result = result + letters[i] }
-    give result
+    when limit > len(body) { limit = len(body) }
+    when limit <= at { give "" }
+    give substr(body, at, limit - at)
 }
 
 export task charAt(text, index) {

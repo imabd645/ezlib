@@ -103,6 +103,26 @@ check("accept() reports the peer address", peerIp, "127.0.0.1")
 server.close()
 
 out ""
+out "-- non-ASCII text is sent in full --"
+// len() counts characters but a socket sends bytes: "café" is 4 characters and
+// 5 bytes, and send() used to pass len() as the byte count, cutting the message.
+server3 = tcp_listen("127.0.0.1", 9961)
+fut3 = spawn(|| {
+    conn = server3.accept()
+    got = conn.recv(1024)
+    conn.sendAll("echo:" + got)
+    conn.close()
+    give got
+})
+wait(300)
+c3 = tcp_connect("127.0.0.1", 9961, 3000)
+c3.sendAll("café 日本 👍")
+check("non-ASCII round trip", c3.recv(1024), "echo:café 日本 👍")
+c3.close()
+check("server received every character", await(fut3), "café 日本 👍")
+server3.close()
+
+out ""
 out "-- binary payloads survive --"
 // 10 bytes with a NUL at index 3. Reading the receive buffer as a C string
 // truncates this to 3, which is what the old recv() did.

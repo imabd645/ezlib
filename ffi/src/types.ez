@@ -30,7 +30,7 @@ export c_bool    = { "_type": "i32",  "_size": 4 }   // C _Bool is int-sized in 
 // ── Floating-point types ─────────────────────────────────────────────────────
 
 export c_float   = { "_type": "f32",    "_size": 4 }  // 32-bit IEEE float
-export c_double  = { "_type": "double", "_size": 8 }  // 64-bit IEEE double
+export c_double  = { "_type": "f64",    "_size": 8 }  // 64-bit IEEE double
 
 // ── Pointer and string types ─────────────────────────────────────────────────
 

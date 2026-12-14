@@ -1,6 +1,6 @@
 {
     "name": "uuid",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "description": "RFC 4122 UUID v4 (random) and RFC 9562 UUID v7 (time-ordered sortable) generation for EZ",
     "author": "Abdullah Masood",
     "main": "main.ez",

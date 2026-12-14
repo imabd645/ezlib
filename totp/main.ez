@@ -19,23 +19,6 @@ use "totp/base32.ez"
 DEFAULT_PERIOD = 30
 DEFAULT_DIGITS = 6
 
-# Bytes to a byte-exact string. EZ strings are UTF-8, so building one with
-# chr() would turn any byte above 127 into two -- and the HMAC would be over
-# the wrong input. Writing through a buffer is exact.
-task octetsToStr(octets) {
-    total = len(octets)
-    when total == 0 { give "" }
-    buf = os_alloc(total)
-    index = 0
-    get b in octets {
-        os_write_byte(buf, index, b % 256)
-        index = index + 1
-    }
-    result = buf_to_str(os_buffer_from_ptr(buf, total))
-    os_free(buf)
-    give result
-}
-
 # The counter as 8 bytes, big-endian, per RFC 4226.
 task counterOctets(counter) {
     octets = []
@@ -62,8 +45,11 @@ export model TOTP {
 
     # HOTP: the counter-based code the whole scheme is built on (RFC 4226).
     static task hotp(secret, counter, digits, algorithm) {
-        key = octetsToStr(base32Decode(secret))
-        message = octetsToStr(counterOctets(counter))
+        // HMAC takes byte ARRAYS. A string cannot carry arbitrary bytes: any byte
+        // above 127 is part of a multi-byte character, and the old octetsToStr()
+        // workaround overflowed the key buffer in crypto.
+        key = base32Decode(secret)
+        message = counterOctets(counter)
 
         digestHex = HMAC.sha1(key, message)
         when algorithm == "SHA256" { digestHex = HMAC.sha256(key, message) }

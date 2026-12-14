@@ -9,7 +9,7 @@ client = Odoo()
 client.url = "https://mycompany.odoo.com"
 client.db = "mycompany"
 client.email = "admin@mycompany.com"
-client.pass = "secret"
+client.pass = "secret"            # or an Odoo API key
 
 session = client.login()
 
@@ -31,12 +31,20 @@ Depends on `httpx`. Windows only, same as `httpx` — it goes through WinHTTP.
 ## Why `/jsonrpc` and not the web session
 
 Odoo also exposes a browser-facing session API (`/web/session/authenticate`,
-cookie-based). odoox talks to the classic `/jsonrpc` endpoint instead:
+cookie-based). odoox's default is the classic `/jsonrpc` endpoint instead:
 `login` on the `common` service returns a `uid`, and every later call
 carries `db, uid, pass` on the `object` service's `execute_kw`. No cookie
 jar, no session expiring mid-script — the same approach `odoorpc` and
 Odoo's own XML-RPC examples use. Transport is `httpx`, so you get real
 status codes and real errors instead of a silently-200 response.
+
+If your host blocks `/jsonrpc`, [`client.loginWeb()`](#web-session-login) uses
+the cookie-based API instead.
+
+> **Odoo versions.** `/jsonrpc` and XML-RPC are Odoo's classic external API.
+> Newer Odoo releases are moving external access to a different endpoint, so
+> check the external-API page of the Odoo documentation for the version you
+> run. odoox targets the classic API.
 
 ## Login
 
@@ -51,49 +59,88 @@ session = client.login()   # throws AuthenticationError if the credentials are w
 ```
 
 `client.url` must be set before `login()`, and `db`/`email`/`pass` must
-all be set — otherwise `login()` throws `OdooxError` before touching the
-network. A trailing slash on `url` is stripped automatically. If Odoo
+all be set — otherwise `login()` throws before touching the network
+(`OdooxError` for a missing/invalid url, `AuthenticationError` for missing
+credentials). A trailing slash on `url` is stripped automatically. If Odoo
 itself rejects the credentials (`login` returns `false`), you get
 `AuthenticationError` naming the email and database, so you're not left
 guessing which of url/db/email/pass was wrong.
+
+**API keys.** Accounts with two-factor authentication can't log in with a
+password over the external API. Create an API key in Odoo (user preferences →
+Account Security) and put the key in `client.pass`.
+
+**https.** The password travels in every request body, so a plain `http://`
+url is refused unless the host is `localhost` / `127.0.0.1`. For a trusted
+network (a LAN test server), opt in:
+
+```ez
+client.allowInsecure()
+```
+
+`client.isLoggedIn()` tells you whether there is a usable login.
+
+```ez
+client.version()   # { "server_version": "17.0", ... } -- needs no login
+```
+
+### Logout
 
 ```ez
 session.logout()
 ```
 
-Drops the `uid` and `pass` this session's client was holding, so they
-don't keep sitting in memory once you're done. Any further call through
-this session (or any other session sharing the same `Odoo()` client)
-fails until `login()` runs again.
+Drops the `uid`, `pass` and web cookie this session's client was holding, so
+they don't keep sitting in memory once you're done. For a web session it also
+asks Odoo to destroy the session (best effort — it never throws). Because the
+credentials live on the `Odoo()` client, this ends the login for **every**
+session built from that client. Any further call fails with
+`AuthenticationError` until `login()` runs again.
 
-### Timeout and retries
+### Web-session login
+
+```ez
+session = client.loginWeb()
+```
+
+Authenticates through `/web/session/authenticate` and keeps the `session_id`
+cookie. Later calls go to `/web/dataset/call_kw/<model>/<method>` with that
+cookie, and the password is not sent again. Everything else — queries,
+retries, errors — works the same. Calling `login()` afterwards switches back
+to `/jsonrpc` and discards the cookie.
+
+### Timeout, retries and backoff
 
 ```ez
 client.withTimeout(60000)   # override the default 30s request timeout (ms)
-client.withRetries(3)       # retry up to 3 times on infra-layer failures
+client.withRetries(3)       # retry read-only calls up to 3 times
+client.withBackoff(500)     # wait 500ms, then 1000ms, then 1500ms between tries
 ```
 
-Both are chainable and can be set before or after `login()` — they live
-on the `Odoo` client and apply to every call made through any `Session`
-it produces. Retries happen immediately with no backoff delay.
+All three are chainable, validate their argument, and can be set before or
+after `login()` — they live on the `Odoo` client and apply to every call made
+through any `Session` it produces. The backoff defaults to 200ms; `0` retries
+immediately.
 
-Retries are only automatic for read-only methods (`read`, `search`,
-`search_read`, `search_count`, `fields_get`, `name_search`, `default_get`,
-`onchange`) — those are safe to blindly replay because they can't leave a
-side effect behind. `create`, `write`, `unlink`, `copy`, and anything
-routed through `session.call(...)` are never retried automatically,
-`withRetries(...)` or not: if a `create` gets a transport failure after
-Odoo has already committed the row but before the response makes it
-back, there's no way to tell that apart from "never reached the server"
-— and blindly replaying it would duplicate the record. Handle retrying a
-mutating call yourself, with your own idempotency check, if you need one.
+**What is retried.** Only *read-only* methods: `read`, `search`, `search_read`,
+`search_count`, `fields_get`, `name_search`, `name_get`, `default_get`,
+`onchange`, `read_group`, `exists`, plus `login` and `version`. Only for failures
+a replay could fix:
 
-A retry fires on either a `ServerError` (Odoo answered with an
-infra-layer error — wrong `db` name, Postgres down) or a raw transport
-exception (connection refused, DNS failure, timeout, a raw non-2xx). It
-never fires for `AccessDeniedError`, `ValidationError`, or a plain
-`RpcError` — those mean Odoo answered and your call itself was wrong, so
-retrying would just fail the same way again.
+| failure | retried |
+|---|---|
+| `ServerError` (Postgres down, deadlock, wrong db) | yes |
+| connection refused, DNS failure, timeout (`TransportError`) | yes |
+| HTTP 5xx / 429 (`HttpError`) | yes |
+| HTTP 4xx, a non-JSON-RPC answer (`ProtocolError`) | no |
+| `AccessDeniedError`, `ValidationError`, `ModelNotFoundError`, any other `RpcError` | no — Odoo answered, your call was wrong |
+
+`create`, `write`, `unlink`, `copy` and anything routed through
+`session.call(...)` are **never** retried, `withRetries(...)` or not: if a
+`create` gets a transport failure after Odoo has already committed the row but
+before the response makes it back, there's no way to tell that apart from
+"never reached the server" — and replaying it would duplicate the record.
+Handle retrying a mutating call yourself, with your own idempotency check.
 
 ## Reading
 
@@ -103,7 +150,8 @@ session.read("res.partner", ["name", "email"])        # only these fields
 session.read("res.partner", nil)                      # same as no field list — explicit
 ```
 
-`.read()` returns a `ReadQuery`. Nothing hits the network until `.exec()`.
+`.read()` returns a `ReadQuery` and runs Odoo's `search_read` (`searchRead()` is
+the same call under a clearer name). Nothing hits the network until `.exec()`.
 
 ```ez
 rows = session.read("res.partner", ["name", "email"])
@@ -115,6 +163,7 @@ rows = session.read("res.partner", ["name", "email"])
     .exec()
 
 one = session.read("res.partner").condition("email='a@b.com'").first()
+n   = session.read("res.partner").condition("active=true").count()
 ```
 
 `ReadQuery` chain methods:
@@ -123,29 +172,31 @@ one = session.read("res.partner").condition("email='a@b.com'").first()
 |---|---|
 | `.condition(expr)` | AND another condition onto the domain |
 | `.OR(expr)` | OR another condition onto the domain |
-| `.limit(n)` | cap the number of rows |
+| `.limit(n)` | cap the number of rows (`n` must be a whole number ≥ 1) |
 | `.noLimit()` | opt out of the default cap below — an intentionally unbounded query |
 | `.offset(n)` | skip the first `n` rows |
 | `.orderBy(spec)` | e.g. `"name asc"` |
 | `.withContext(ctx)` | merge extra context into this query only |
 | `.includeArchived()` | shorthand for `.withContext({ "active_test": false })` |
 | `.exec()` | run the query, returns a list of row maps |
-| `.first()` | run with `limit(1)`, returns the first row map or `nil` |
+| `.first()` | the first row map or `nil`; does not change the query |
+| `.count()` | how many rows match, via `search_count` (no row data fetched) |
 | `.all(batchSize=500)` | page through every matching row automatically |
 
 Any `.exec()` without an explicit `.limit(...)` or `.noLimit()` is capped
 at 1000 rows — a query against a big table won't silently try to pull
-every row over the wire just because you forgot a limit. Set it
-explicitly, opt out with `.noLimit()`, or use `.all()` below if you
-actually want everything:
+every row over the wire just because you forgot a limit.
 
 ```ez
 allActive = session.read("res.partner").condition("active=true").all()
 allActive = session.read("res.partner").all(200)   # custom batch size, default 500
 ```
 
-`.all()` pages through `search_read` in batches rather than making one
-unbounded call, so it doesn't ask Odoo for the entire table in one shot.
+`.all()` pages through `search_read` in batches. It ignores `.limit()`, starts
+at `.offset()`, and orders by `.orderBy()` — or by `id` when none is set, so a
+table that changes between pages can't reshuffle rows across batches. A batch
+size that is not a whole number ≥ 1 throws `OdooxError`. The query itself is not
+modified, so it can be reused.
 
 ### Conditions
 
@@ -155,8 +206,9 @@ unbounded call, so it doesn't ask Odoo for the entire table in one shot.
 | operator | means |
 |---|---|
 | `=` | equals |
-| `!=` | not equals |
+| `!=`, `<>` | not equals |
 | `>`, `>=`, `<`, `<=` | comparison |
+| `=?` | equals, unless the value is unset |
 | `in`, `not in` | membership against a list |
 | `like`, `ilike`, `not like`, `not ilike` | pattern match (`ilike` case-insensitive) |
 | `=like`, `=ilike` | exact-pattern variants |
@@ -168,12 +220,38 @@ session.read("res.partner").condition("name not in ['Acme', 'Beta']").exec()
 session.read("res.partner").condition("name ilike 'acme%'").exec()
 ```
 
+The text is scanned left to right and the **first** operator wins, so an operator
+word inside the value is just text: `name='Cash in hand'` is
+`["name", "=", "Cash in hand"]`. Word operators only match as whole,
+space-separated words (case-insensitive), so a field like `average_in_stock` is
+never mistaken for `in`.
+
 Values are auto-typed: `87429` → int, `12.5` → float, `'Bob'` or `"Bob"` →
 string (quotes stripped), `true` / `false` / `nil` → themselves, anything
-else is left as a string. For `in` / `not in` / `child_of` / `parent_of`,
-the value is parsed as a list — `[1, 2, 3]`, `('a', 'b')`, or a bare
-`1, 2, 3` all work, and a single bare value with no brackets becomes a
-one-item list.
+else (including `1.2.3`) is left as a string. For `in` / `not in` /
+`child_of` / `parent_of`, the value is parsed as a list — `[1, 2, 3]`,
+`('a', 'b')`, or a bare `1, 2, 3` all work, and a single bare value with no
+brackets becomes a one-item list. A condition with no field, no operator or no
+value throws `ConditionError` (use `''` for an empty string).
+
+#### Structured conditions — for any value you didn't write yourself
+
+Parsing a string is fine for literals in your own code. For a value that comes
+from a user or a file, pass the pieces separately; the value is **never
+parsed**, so any text is safe:
+
+```ez
+session.read("res.partner").condition("name", "ilike", userInput).exec()
+session.read("res.partner").condition("id", "in", [1, 2, 3]).exec()
+session.read("res.partner").condition(["state", "!=", "done"]).exec()   # ready-made triple
+```
+
+An unknown operator, or a triple that isn't `[field, operator, value]`, throws
+`ConditionError`. All three spellings work on `.condition(...)` and `.OR(...)`
+of every query type; `session.search` and `session.count` take the string or
+ready-made-triple form.
+
+#### AND / OR
 
 `.condition(...)` combines with whatever's already there using **AND**.
 `.OR(...)` combines using **OR** — so `.condition(a).OR(b)` means
@@ -187,8 +265,9 @@ vips = session.read("res.partner")
     .exec()
 ```
 
-This mirrors how Odoo domains actually evaluate (prefix notation, implicit
-AND between leftover terms), rather than an AND-list with OR bolted on.
+Chains read left to right: `.condition(a).OR(b).condition(c)` is
+`(a OR b) AND c`. This mirrors how Odoo domains actually evaluate (prefix
+notation, implicit AND between leftover terms).
 
 The same `.condition(...)` / `.OR(...)` chaining is available on
 `ReadQuery`, `WriteQuery`, `DeleteQuery`, and `CountQuery`.
@@ -208,8 +287,7 @@ archived = session.read("res.partner")
     .condition("id=87429")
     .exec()
 
-# shorthand for the common case of including archived (active=false) rows,
-# which Odoo excludes by default
+# shorthand for the common case of including archived (active=false) rows
 archived = session.read("res.partner").includeArchived().condition("id=87429").exec()
 ```
 
@@ -242,7 +320,8 @@ session.write("res.partner").value("name", "x").ids([87429, 8129]).exec()
 | `.value(field, val)` | set a field to write; call as many times as needed |
 | `.condition(expr)` | AND a condition onto the search domain |
 | `.OR(expr)` | OR a condition onto the search domain |
-| `.ids([...])` | write directly to known ids, skipping the search |
+| `.ids([...])` | write directly to known ids (a bare id works too), skipping the search |
+| `.maxRows(n)` | safety rail — see below |
 | `.withContext(ctx)` | context for both the search and the write |
 | `.includeArchived()` | shorthand for `.withContext({ "active_test": false })` |
 | `.exec()` | run it — returns `false` if nothing matched, else the write result |
@@ -251,9 +330,17 @@ session.write("res.partner").value("name", "x").ids([87429, 8129]).exec()
 throws if called with neither `.condition(...)` nor `.ids(...)` — a write
 with no target would otherwise silently hit every row.
 
-`write`/`unlink`/`create`/`copy` are never auto-retried on failure, even
-with `client.withRetries(...)` set — see
-[Timeout and retries](#timeout-and-retries).
+### `maxRows` — a guard on bulk changes
+
+A condition is resolved *before* the change, and `id>0` matches everything. Put a
+ceiling on what a write or delete may touch:
+
+```ez
+session.write("res.partner").value("active", false).condition("country_id=233").maxRows(50).exec()
+```
+
+If more than 50 records match, `TooManyRowsError` is thrown — carrying
+`.count` and `.limit` — and **nothing is written**.
 
 ## Creating
 
@@ -269,10 +356,13 @@ same as Odoo's own `create()` does:
 ids = session.create("res.partner", [{ "name": "A" }, { "name": "B" }])   # -> [idA, idB]
 ```
 
+Anything other than a map or a non-empty list of maps throws `OdooxError`.
+
 ## Deleting
 
 ```ez
 session.unlink("res.partner", [87429])                            # -> true
+session.unlink("res.partner", 87429)                              # a bare id is fine
 session.unlink("res.partner", [87429], { "lang": "fr_FR" })        # with context
 ```
 
@@ -282,22 +372,15 @@ returns a `DeleteQuery` — mirrors `write()`: resolves the domain with a
 
 ```ez
 session.delete("res.partner").condition("active=false").exec()
-session.delete("res.partner").condition("country_id=233").OR("vip=false").exec()
+session.delete("res.partner").condition("country_id=233").OR("vip=false").maxRows(100).exec()
 
 # already have ids? skip the search
 session.delete("res.partner").ids([87429, 8129]).exec()
 ```
 
-`DeleteQuery` chain methods:
-
-| method | does |
-|---|---|
-| `.condition(expr)` | AND a condition onto the search domain |
-| `.OR(expr)` | OR a condition onto the search domain |
-| `.ids([...])` | delete directly by known ids, skipping the search |
-| `.withContext(ctx)` | context for both the search and the delete |
-| `.includeArchived()` | shorthand for `.withContext({ "active_test": false })` |
-| `.exec()` | run it — returns `false` if nothing matched, else the unlink result |
+`DeleteQuery` chain methods: `.condition(expr)`, `.OR(expr)`, `.ids([...])`,
+`.maxRows(n)`, `.withContext(ctx)`, `.includeArchived()` and `.exec()` — returns
+`false` if nothing matched, else the unlink result.
 
 `.exec()` throws `OdooxError` if called with neither `.condition(...)` nor
 `.ids(...)` — a delete with no target would otherwise silently wipe every
@@ -313,10 +396,8 @@ session.search("res.partner", "active=true", nil, nil, 0, "name asc")   # + orde
 ```
 
 `session.search(modelName, conditionExpr=nil, context=nil, limit=nil,
-offset=0, order=nil)` — ids only, no row data. Useful when you don't need
-what `.read(...).exec()` would also fetch: checking existence, or
-resolving ids to hand to `write()`/`unlink()` yourself. Bounded by the
-same default limit as `ReadQuery` unless you pass an explicit one.
+offset=0, order=nil)` — ids only, no row data. Bounded by the same default limit
+as `ReadQuery` unless you pass an explicit one.
 
 ## Counting
 
@@ -325,9 +406,9 @@ session.count("res.partner")                # -> total rows
 session.count("res.partner", "active=true") # -> filtered count, single condition
 ```
 
-For a compound domain — anything that needs `.condition(...)` chained
-with `.OR(...)` — use `session.countQuery(modelName)` instead, which
-returns a `CountQuery`:
+For a compound domain use `session.countQuery(modelName)` (or
+`.read(...).count()`), which chains `.condition(...)` / `.OR(...)` and calls
+`search_count` — it never fetches row data.
 
 ```ez
 session.countQuery("res.partner")
@@ -335,19 +416,6 @@ session.countQuery("res.partner")
     .OR("country_id=233")
     .exec()
 ```
-
-`CountQuery` chain methods:
-
-| method | does |
-|---|---|
-| `.condition(expr)` | AND a condition onto the domain |
-| `.OR(expr)` | OR a condition onto the domain |
-| `.withContext(ctx)` | context for this count |
-| `.includeArchived()` | shorthand for `.withContext({ "active_test": false })` |
-| `.exec()` | run it — returns the row count |
-
-`CountQuery` calls `search_count` directly — it never fetches row data,
-unlike falling back to `.read(...).exec()` and taking `len()`.
 
 ## Inspecting a model
 
@@ -386,9 +454,7 @@ Wraps Odoo's `onchange` RPC: given a partial values map and the field
 that just changed, returns `{ "value": {...}, "warning": {...} }` the way
 a form view would react to that edit. `ids` defaults to `[]` (a new,
 unsaved record) — pass existing ids as a fifth argument to onchange
-against a real record instead. `fieldsSpec` mirrors the onchange spec a
-view arch would send: a map of field name to trigger spec (commonly just
-`"1"` per field you care about).
+against a real record instead.
 
 ## Attachments and binary fields
 
@@ -402,9 +468,8 @@ data = session.readBinary("ir.attachment", attId, "datas")   # -> base64 string 
 
 `uploadAttachment` wraps `create("ir.attachment", ...)`. odoox doesn't
 encode the file for you — `base64Data` must already be base64-encoded
-before you pass it in. `readBinary` is a small convenience over `.read()`
-for pulling a single binary field; it works on any model with a binary
-field, not just `ir.attachment`.
+before you pass it in. `readBinary` is a small convenience for pulling a
+single binary field; it works on any model with a binary field.
 
 ## Generic passthrough
 
@@ -417,15 +482,14 @@ session.call("sale.order", "action_confirm", [[12]], { "context": { "lang": "fr_
 ```
 
 Passthrough calls are never auto-retried — see
-[Timeout and retries](#timeout-and-retries).
+[Timeout, retries and backoff](#timeout-retries-and-backoff).
 
 ## `res.users` group management
 
 `groups_id` is a many2many, so a plain `write()` would replace the
 *entire* list. These helpers use Odoo's x2many link/unlink commands
 instead, so adding or removing a group never disturbs the groups already
-there. `userId` defaults to the currently logged-in user
-(`session.odoo.uid`) when omitted.
+there. `userId` defaults to the currently logged-in user when omitted.
 
 ```ez
 session.addGroup(80)                 # add group 80 to the current user
@@ -441,12 +505,11 @@ session.getGroups()                  # -> [80, 12, 1, ...] raw ids
 session.getGroups(47)                # -> raw ids for user id 47
 
 session.getGroupDetails()            # -> [{ id, name, category_id }, ...]
-session.getGroupDetails(47)          # for user id 47
 session.getGroupDetails(47, ["name"]) # fewer fields
 ```
 
-`groupIds` can be passed bare (`80`) or as a list (`[80, 12]`) — a bare
-value is wrapped into a one-item list automatically.
+`groupIds` can be passed bare (`80`), as a numeric string (`"80"`), or as a
+list (`[80, 12]`). Anything else throws `OdooxError`.
 
 ## Errors
 
@@ -459,42 +522,68 @@ use "odoox/errors.ez"
 try {
     session.read("res.user").exec()
 }
-catch (AuthenticationError e) { out "bad credentials: " + e.message }
+catch (AuthenticationError e) { out "log in again: " + e.message }
 catch (AccessDeniedError e)   { out "not allowed: " + e.message }
 catch (ModelNotFoundError e)  { out "no such model: " + e.message }
+catch (RecordNotFoundError e) { out "that record is gone: " + e.message }
 catch (ValidationError e)     { out "rejected: " + e.message }
-catch (ServerError e)         { out "infra problem, auto-retried for read-only calls: " + e.message }
-catch (RpcError e)            { out e.service + "." + e.method + " failed: " + e.message }
+catch (ServerError e)         { out "Odoo's database is unhappy: " + e.message }
+catch (RpcError e)            { out e.where() + " failed: " + e.message }
+catch (HttpError e)           { out "HTTP " + str(e.status) + " from " + e.url }
+catch (TransportError e)      { out "could not reach Odoo: " + e.message }
 catch (OdooxError e)          { out "odoox misuse: " + e.message }
 ```
 
+```
+OdooxError
+├─ AuthenticationError     bad/missing credentials, not logged in, expired session
+├─ ConditionError          a condition odoox cannot parse  (.expression)
+├─ TooManyRowsError        a write/delete exceeded maxRows (.count, .limit)
+├─ TransportError          no usable answer  (.url, .cause, .retryable)
+│  ├─ HttpError            non-2xx status    (.status, .body)
+│  └─ ProtocolError        2xx but not JSON-RPC -- usually a wrong URL (.body)
+└─ RpcError                Odoo answered with an error
+   ├─ AccessDeniedError
+   ├─ ModelNotFoundError
+   ├─ RecordNotFoundError
+   ├─ ValidationError
+   └─ ServerError
+```
+
+Every subclass extends the one above it, so `catch (RpcError e)` also catches
+`AccessDeniedError`, `ModelNotFoundError`, `RecordNotFoundError`,
+`ValidationError` and `ServerError`; `catch (TransportError e)` also catches
+`HttpError` and `ProtocolError`; and `catch (OdooxError e)` catches everything
+odoox throws.
+
 | type | when |
 |---|---|
-| `AuthenticationError` | `login()` — missing config, or Odoo rejected the credentials |
-| `ServerError` | psycopg2 / connection-layer failure — wrong `db` name, Postgres down, unreachable. Not your call being wrong; auto-retried for read-only calls (see [Timeout and retries](#timeout-and-retries)) |
+| `AuthenticationError` | `login()` — missing config or rejected credentials; a call after `logout()` or before `login()`; Odoo reporting an expired session |
+| `ConditionError` | an empty condition, or one with no field, operator or value; an unknown operator in the structured form |
+| `TooManyRowsError` | `maxRows(n)` would have been exceeded; nothing was changed |
+| `TransportError` | connection refused, DNS failure, TLS, timeout — the request never produced an answer. `.cause` is the underlying exception |
+| `HttpError` | a non-2xx status with no JSON-RPC error in the body. 5xx and 429 are `retryable` |
+| `ProtocolError` | a 2xx answer that is not JSON-RPC (an HTML login page, a wrong URL), or a body with neither `result` nor `error`; or a web login that returned no cookie |
+| `ServerError` | Postgres / connection-layer failure — wrong `db` name, database down, deadlock, cancelled query. Retried for read-only calls |
 | `AccessDeniedError` | `odoo.exceptions.AccessError`, or a message starting "Access Denied" |
 | `ModelNotFoundError` | "Object X doesn't exist" — wrong model name, e.g. `res.user` instead of `res.users` |
-| `ValidationError` | `odoo.exceptions.ValidationError` / `UserError` — a business-logic rejection |
-| `RpcError` | anything else `object.execute_kw` returned as an error; carries `.service`, `.method`, `.odooException` (Odoo's Python exception class name, when it sent one) |
-| `OdooxError` | misuse of the library itself — missing `.value(...)` before `write().exec()`, an unparsable `.condition(...)`, etc. |
+| `RecordNotFoundError` | `odoo.exceptions.MissingError` — the record id was deleted or never existed |
+| `ValidationError` | `ValidationError` / `UserError`, or a database constraint (unique, not-null, foreign key) |
+| `RpcError` | anything else `execute_kw` returned as an error |
+| `OdooxError` | misuse of the library itself — a wrong argument type, `write()` with no `.value(...)`, and so on. The message names the call and the bad value |
 
-Every subclass extends the one above it in that table, so
-`catch (RpcError e)` also catches `AccessDeniedError`, `ModelNotFoundError`,
-`ValidationError`, and `ServerError`, and `catch (OdooxError e)` catches
-everything odoox throws.
+Every `RpcError` carries `.service`, `.method`, `.modelName`, `.code`,
+`.odooException` (Odoo's Python exception class, when it sent one) and `.debug`
+(Odoo's server-side traceback, when it sent one — good for a bug report, not for
+an end user). `.where()` returns `"res.partner.execute_kw"`.
 
 Classification reads Odoo's `error.data.name` (the Python exception's class
 path) when present, and falls back to matching the message text Odoo
 itself uses ("Access Denied", "doesn't exist", `database "name" ... does
-not exist`) when it isn't. A response odoox doesn't recognize still
-throws — as a plain `RpcError` rather than something more specific — so
-nothing is silently swallowed.
-
-A transport failure (DNS, TLS, timeout) throws from `httpx` underneath,
-not from `odoox` — see the `httpx` README for that shape. It's still
-caught and retried internally for read-only calls, per
-[Timeout and retries](#timeout-and-retries); it only surfaces to you
-uncaught once retries (if any) are exhausted.
+not exist`) when it isn't. A response odoox doesn't recognize still throws — as
+a plain `RpcError` rather than something more specific — so nothing is silently
+swallowed. A database `IntegrityError` is a `ValidationError`, not a
+`ServerError`: your data was wrong, and replaying it won't help.
 
 ## Testing without a live Odoo
 
@@ -507,7 +596,55 @@ client.http = client.http.useTransport(fn(request) {
 })
 ```
 
-See `test.ez` for a full example that never touches the network.
+The request map carries `path` (`/jsonrpc`, or `/web/dataset/call_kw/...` in web
+mode), `headers` and `body` (JSON text). `test.ez` is a full example — 170+
+checks covering parsing, retries, every error class, paging, the `maxRows` guard
+and web mode — and never touches the network:
+
+```
+ez test.ez
+```
+
+## Changelog
+
+### 0.2.0
+**Fixed**
+- `withRetries()` did nothing for the default `/jsonrpc` mode: the retry gate
+  checked the RPC method (`execute_kw`) instead of the Odoo method, so no call
+  was ever retried. Read-only calls are now retried as documented.
+- Retries also fired for `AccessDeniedError`, `ValidationError` and other errors
+  that a replay can't fix. Only `ServerError` and retryable transport failures
+  are retried now, with a backoff between attempts.
+- The condition parser took the first operator in a fixed list order, not the
+  leftmost one, so `name='Cash in hand'` and `note='I like it'` were misparsed.
+- `.all(0)` looped forever; `.all()` and `.first()` permanently changed the
+  query; `.all()` copied the whole result on every page.
+- `login()` after `loginWeb()` kept using the stale cookie; `logout()` left the
+  cookie in place.
+- A database `IntegrityError` was classified as a (retryable) `ServerError`.
+- The test suite was out of date and aborted on its first line.
+
+**Added**
+- Structured conditions: `.condition(field, op, value)` and `.condition([f, op, v])`.
+- `.maxRows(n)` on `write()`/`delete()`; `ReadQuery.count()`; `searchRead()`;
+  `client.version()`, `client.isLoggedIn()`, `client.withBackoff(ms)`.
+- Operators `<>` and `=?`; case-insensitive operator words.
+- New exceptions: `TransportError`, `HttpError`, `ProtocolError`,
+  `ConditionError`, `TooManyRowsError`, `RecordNotFoundError`. `RpcError` now
+  carries `.modelName`, `.code` and `.debug`.
+- Argument validation on every public call, with errors that name the call and
+  the bad value.
+- Web-session mode is documented and tested.
+
+**Changed (may break)**
+- Network failures are now `TransportError` / `HttpError` / `ProtocolError`
+  (all `OdooxError`s), not a bare `httpx` exception.
+- A plain `http://` url is refused unless the host is localhost; call
+  `client.allowInsecure()` to opt in.
+- A call made while logged out throws `AuthenticationError` before any request.
+- `.limit(0)` and negative offsets now throw instead of being sent to Odoo.
+- A condition with no value (`"name="`) throws `ConditionError`.
+- The unused `csv` dependency was dropped.
 
 ## License
 

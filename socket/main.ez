@@ -38,6 +38,66 @@ use "src/errors.ez"
 wsa_init()
 
 // ── A connected socket ──────────────────────────────────────────────────────
+// ── outgoing text ────────────────────────────────────────────────────────────
+//
+// len(), substr() and ord() count CHARACTERS, but a socket sends BYTES: "café"
+// is 4 characters and 5 bytes. send() used to hand len(payload) to the OS as the
+// byte count, so any message with a non-ASCII character was cut short -- a
+// server that echoed "café 日本" got back "café ".
+//
+// _outgoing() returns the pointer and the true byte count. Pure ASCII, nearly
+// every call, passes the string straight through as before; anything else is
+// encoded to UTF-8 in a buffer.
+
+task _isAsciiText(body) {
+    when len(body) == 0 { give true }
+    give re_test(body, "[^\\x00-\\x7F]") == false
+}
+
+task _utf8Octets(body) {
+    total = len(body)
+    octets = []
+    i = 0
+    while i < total {
+        c = ord(substr(body, i, 1))
+        when c < 128 {
+            push(octets, c)
+        }
+        other when c < 2048 {
+            push(octets, 192 + floor(c / 64))
+            push(octets, 128 + c % 64)
+        }
+        other when c < 65536 {
+            push(octets, 224 + floor(c / 4096))
+            push(octets, 128 + floor(c / 64) % 64)
+            push(octets, 128 + c % 64)
+        }
+        other {
+            push(octets, 240 + floor(c / 262144))
+            push(octets, 128 + floor(c / 4096) % 64)
+            push(octets, 128 + floor(c / 64) % 64)
+            push(octets, 128 + c % 64)
+        }
+        i = i + 1
+    }
+    give octets
+}
+
+// { ptr, n, owned }: `ptr` is the string itself when it is ASCII, else a buffer
+// the caller must free (owned == true).
+task _outgoing(payload) {
+    when _isAsciiText(payload) { give { "ptr": payload, "n": len(payload), "owned": false } }
+    octets = _utf8Octets(payload)
+    n = len(octets)
+    ptr = os_alloc(n + 1)
+    i = 0
+    while i < n {
+        os_write_byte(ptr, i, octets[i])
+        i = i + 1
+    }
+    give { "ptr": ptr, "n": n, "owned": true }
+}
+
 export model Conn {
     init(fd = -1, ip = "", port = 0) {
         self.fd = fd
@@ -93,9 +153,11 @@ export model Conn {
     task send(data) {
         when self.closed { throw SocketError("send on a closed socket") }
         payload = str(data)
-        n = len(payload)
+        o = _outgoing(payload)
+        n = o["n"]
         when n == 0 { give 0 }
-        sent = os_call(SockFFI.send, "int", self.fd, payload, n, 0)
+        sent = os_call(SockFFI.send, "int", self.fd, o["ptr"], n, 0)
+        when o["owned"] { os_free(o["ptr"]) }
         when sent < 0 { raise_socket("send failed") }
         give sent
     }
@@ -107,15 +169,27 @@ export model Conn {
     // message was silently dropped.
     task sendAll(data) {
         payload = str(data)
-        total = len(payload)
+        o = _outgoing(payload)
+        total = o["n"]
         sent = 0
-        while sent < total {
-            remaining = substr(payload, sent, total - sent)
-            n = os_call(SockFFI.send, "int", self.fd, remaining, total - sent, 0)
-            when n < 0 { raise_socket("send failed") }
-            when n == 0 { throw SocketError("send made no progress -- peer is not accepting data") }
-            sent = sent + n
+        try {
+            while sent < total {
+                // ASCII: one character is one byte, so substr() slices by byte.
+                // Otherwise slice the encoded buffer by moving the pointer.
+                remaining = o["ptr"]
+                when o["owned"] { remaining = o["ptr"] + sent }
+                other { remaining = substr(payload, sent, total - sent) }
+                n = os_call(SockFFI.send, "int", self.fd, remaining, total - sent, 0)
+                when n < 0 { raise_socket("send failed") }
+                when n == 0 { throw SocketError("send made no progress -- peer is not accepting data") }
+                sent = sent + n
+            }
         }
+        catch (e) {
+            when o["owned"] { os_free(o["ptr"]) }
+            throw e
+        }
+        when o["owned"] { os_free(o["ptr"]) }
         give sent
     }
 
@@ -197,7 +271,9 @@ export model UdpSocket {
         addr = resolve(host, port, SOCK_DGRAM)
         when addr == 0 { throw SocketError("cannot resolve '" + str(host) + "'", wsa_last_error()) }
         payload = str(data)
-        n = os_call(SockFFI.sendto, "int", self.fd, payload, len(payload), 0, addr, SOCKADDR_LEN)
+        o = _outgoing(payload)
+        n = os_call(SockFFI.sendto, "int", self.fd, o["ptr"], o["n"], 0, addr, SOCKADDR_LEN)
+        when o["owned"] { os_free(o["ptr"]) }
         os_free(addr)
         when n < 0 { raise_socket("sendTo failed") }
         give n

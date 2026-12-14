@@ -1,6 +1,6 @@
 {
   "name": "httpx",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "HTTP client for EZ over WinHTTP. Real status codes and response headers, any verb, byte-exact bodies, JSON and form helpers, retries and downloads.",
   "author": "Abdullah Masood",
   "main": "main.ez",

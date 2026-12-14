@@ -109,18 +109,30 @@ export STREAMED = "__ez_streamed__"
 
 export task stream_begin(req, status = 200, headers = nil) {
     when typeOf(headers) == "nil" { headers = {} }
+    when not has_key(headers, "Content-Type") { headers["Content-Type"] = "text/plain; charset=utf-8" }
+    # Persist session state set before streaming starts and include any
+    # Set-Cookie header, since no headers can be added after stream_begin.
+    # after() hooks (security headers, logging) also run now; headers cannot
+    # change once the stream has started.
+    when has_key(req, "__app__") and has_key(req, "__session_id__") {
+        app = req["__app__"]
+        req["__session_id__"] = app._finishSession(req, headers, req["__session_id__"])
+        sRes = app._runAfter(req, {"status": status, "headers": headers, "body": ""})
+        status = sRes["status"]
+        when typeOf(sRes["headers"]) == "dictionary" or typeOf(sRes["headers"]) == "dict" { headers = sRes["headers"] }
+    }
     phrase = "OK"
     when has_key(WebUtils.HTTP_STATUS, status) { phrase = WebUtils.HTTP_STATUS[status] }
     h = "HTTP/1.1 " + str(status) + " " + phrase + "\r\nServer: EZ Web Framework\r\nTransfer-Encoding: chunked\r\n"
-    when not has_key(headers, "Content-Type") { headers["Content-Type"] = "text/plain; charset=utf-8" }
     h = h + emitHeaderLines(headers) + "\r\n"
     give os_call(HttpAccelFFI.streamBegin, "int", req["id"], h)
 }
 
 export task stream_write(req, chunk) {
     s = str(chunk)
-    when len(s) == 0 { give 0 }
-    give os_call(HttpAccelFFI.streamWrite, "int", req["id"], s, len(s))
+    n = WebUtils.byteLength(s)
+    when n == 0 { give 0 }
+    give os_call(HttpAccelFFI.streamWrite, "int", req["id"], s, n)
 }
 
 export task stream_end(req) {
@@ -237,6 +249,56 @@ export model WebUtils {
         502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"
     }
 
+    # Byte length of an EZ string (len() counts characters, not bytes). Used
+    # wherever a string crosses the FFI boundary with an explicit size, for
+    # Content-Length, and for binary payload sizes.
+    static task byteLength(value) {
+        give buf_size(buffer(str(value)))
+    }
+
+    # Remove CR, LF and NUL from text that goes into an HTTP header. Without
+    # this, a value derived from user input can inject extra headers or split
+    # the response (CRLF injection).
+    static task sanitizeHeader(value) {
+        s = str(value)
+        total = len(s)
+        result = ""
+        i = 0
+        while i < total {
+            ch = substr(s, i, 1)
+            c = ord(ch)
+            when c != 13 and c != 10 and c != 0 { result = result + ch }
+            i = i + 1
+        }
+        give result
+    }
+
+    static task sanitizeCookieName(value) {
+        s = WebUtils.sanitizeHeader(value)
+        total = len(s)
+        result = ""
+        i = 0
+        while i < total {
+            ch = substr(s, i, 1)
+            when ch != ";" and ch != "," and ch != "=" and ch != " " and ch != "\t" { result = result + ch }
+            i = i + 1
+        }
+        give result
+    }
+
+    static task sanitizeCookieValue(value) {
+        s = WebUtils.sanitizeHeader(value)
+        total = len(s)
+        result = ""
+        i = 0
+        while i < total {
+            ch = substr(s, i, 1)
+            when ch != ";" { result = result + ch }
+            i = i + 1
+        }
+        give result
+    }
+
     static task hexVal(c) {
         c = lower(c)
         when c == "0" { give 0 } other when c == "1" { give 1 }
@@ -347,13 +409,14 @@ export model WebUtils {
 export task emitHeaderLines(h) {
     outStr = ""
     get hk in keys(h) {
+        safeName = WebUtils.sanitizeHeader(hk)
         hv = h[hk]
         when typeOf(hv) == "array" {
             get one in hv {
-                outStr = outStr + hk + ": " + str(one) + "\r\n"
+                outStr = outStr + safeName + ": " + WebUtils.sanitizeHeader(one) + "\r\n"
             }
         } other {
-            outStr = outStr + hk + ": " + str(hv) + "\r\n"
+            outStr = outStr + safeName + ": " + WebUtils.sanitizeHeader(hv) + "\r\n"
         }
     }
     give outStr
@@ -432,16 +495,16 @@ export task json_response(data, status = 200) {
 # the header string, so attributes were easy to get wrong or forget.
 export task set_cookie(res, name, value, opts = nil) {
     when typeOf(opts) == "nil" { opts = {} }
-    c = str(name) + "=" + str(value)
+    c = WebUtils.sanitizeCookieName(name) + "=" + WebUtils.sanitizeCookieValue(value)
     p = "/"
-    when has_key(opts, "path") { p = str(opts["path"]) }
+    when has_key(opts, "path") { p = WebUtils.sanitizeHeader(opts["path"]) }
     c = c + "; Path=" + p
     when has_key(opts, "maxAge") { c = c + "; Max-Age=" + str(opts["maxAge"]) }
-    when has_key(opts, "domain") { c = c + "; Domain=" + str(opts["domain"]) }
+    when has_key(opts, "domain") { c = c + "; Domain=" + WebUtils.sanitizeHeader(opts["domain"]) }
     when not has_key(opts, "httpOnly") or opts["httpOnly"] { c = c + "; HttpOnly" }
     when has_key(opts, "secure") and opts["secure"] { c = c + "; Secure" }
     ss = "Lax"
-    when has_key(opts, "sameSite") { ss = str(opts["sameSite"]) }
+    when has_key(opts, "sameSite") { ss = WebUtils.sanitizeHeader(opts["sameSite"]) }
     c = c + "; SameSite=" + ss
     when not has_key(res, "headers") { res["headers"] = {} }
     # Append rather than assign: setting a second cookie used to overwrite the
@@ -469,8 +532,11 @@ export task regenerate_session(req) {
 }
 
 export task clear_session(req) {
-    get k in keys(req["session"]) { req["session"][k] = nil }
+    # Emptied sessions are retired at response time: the framework deletes the
+    # server-side record and expires the cookie. Replacing the dictionary is
+    # enough; setting the marker also makes intent explicit.
     req["session"] = {}
+    req["__clear_session__"] = true
     give req
 }
 
@@ -553,10 +619,21 @@ export model FileSessionStore {
         self.storageDir = storageDir
         self.ttlSeconds = ttlSeconds
     }
+    # Session ids come straight from a client cookie, so they must never be
+    # used to build a filesystem path unchecked: "../../secret" would read or
+    # delete arbitrary .json files. Server-issued ids are "sess_" + hex, but
+    # allow any short token of safe characters so custom stores/tests work.
+    task _validSid(sid) {
+        when typeOf(sid) != "string" { give false }
+        n = len(sid)
+        when n < 1 or n > 128 { give false }
+        give re_test(sid, "^[A-Za-z0-9_-]+$") == true
+    }
     task _getPath(sid) {
         give self.storageDir + "/" + sid + ".json"
     }
     task get(sid) {
+        when not self._validSid(sid) { give {} }
         path = self._getPath(sid)
         when file_exists(path) {
             # Expiry keys off the file's mtime rather than a timestamp written
@@ -575,16 +652,36 @@ export model FileSessionStore {
                     give {}
                 }
             }
-            content = readFile(path)
-            give parse_json(content)
+            try {
+                content = readFile(path)
+                parsed = parse_json(content)
+                when typeOf(parsed) == "dictionary" or typeOf(parsed) == "dict" { give parsed }
+            }
+            catch (e) { }
+            # Corrupt or partially written file: treat as no session.
+            give {}
         }
         give {}
     }
     task set(sid, data) {
+        when not self._validSid(sid) { give nil }
         path = self._getPath(sid)
-        writeFile(path, to_json(data))
+        # Write a neighbouring temp file and rename over the target. A rename
+        # is atomic, so another worker or reader sees either the old complete
+        # JSON or the new complete JSON, never a truncated half-file.
+        tmp = path + ".tmp." + secure_token(8)
+        try {
+            writeFile(tmp, to_json(data))
+            File.rename(tmp, path)
+        }
+        catch (e) {
+            try { File.remove(tmp) } catch (inner) { }
+            throw e
+        }
+        give nil
     }
     task delete(sid) {
+        when not self._validSid(sid) { give nil }
         path = self._getPath(sid)
         when file_exists(path) {
             # There is no file-deletion builtin, so go through DeleteFileA. If
@@ -597,6 +694,7 @@ export model FileSessionStore {
                 writeFile(path, "{}")
             }
         }
+        give nil
     }
 }
 
@@ -721,6 +819,7 @@ export model Router {
     init() {
         self.routes = {}
         self.middlewares = []
+        self.routeSeq = 0
     }
     # Returns the handler so this works as a decorator too. A decorator's return
     # value REBINDS the decorated name, so a registrar that returned nothing
@@ -728,7 +827,8 @@ export model Router {
     task use(handler) { push(self.middlewares, handler)  give handler }
     task _addRoute(method, pathPattern, handler) {
         parts = split(pathPattern, "/")
-        self.routes[method + "_" + pathPattern] = { "pattern": parts, "handler": handler }
+        self.routeSeq = self.routeSeq + 1
+        self.routes[method + "_" + pathPattern] = { "pattern": parts, "handler": handler, "seq": self.routeSeq }
     }
     # Two calling styles, same method:
     #   router.get("/x", |req| { ... })      -- direct
@@ -778,6 +878,15 @@ export model WebApp {
         self.keep_alive = true
         # Cache-Control max-age (seconds) advertised for served static files.
         self.static_max_age = 3600
+        # Only cache static text files up to this size (bytes) so a bounded
+        # number of huge files cannot pin arbitrary memory.
+        self.static_cache_max_file_bytes = 1024 * 1024
+        # Add "; Secure" to the session cookie. Off by default because the
+        # built-in server speaks plain HTTP; turn this on behind TLS.
+        self.sessionCookieSecure = false
+        # Registration order, used to break equal-specificity route ties
+        # deterministically instead of depending on dictionary hash order.
+        self.routeSeq = 0
         # Per-request tracing, off by default. The framework used to print
         # "CALLBACK TRIGGERED: ..." and "RESPONDING length: ..." on EVERY
         # request, which is pure noise in any real deployment. Set
@@ -791,6 +900,139 @@ export model WebApp {
     task setSessionStore(store, ttlSeconds = nil) {
         self.sessionStore = store
         when typeOf(ttlSeconds) != "nil" { self.sessionTTL = ttlSeconds }
+        give self
+    }
+
+    # Drop only the ez_session entry from Set-Cookie, leaving cookies the
+    # handler set (possibly as an array alongside it) intact.
+    task _removeSessionCookie(h) {
+        when not has_key(h, "Set-Cookie") { give nil }
+        cur = h["Set-Cookie"]
+        when typeOf(cur) == "array" {
+            kept = []
+            get c in cur {
+                when not startsWith(str(c), "ez_session=") { push(kept, c) }
+            }
+            when len(kept) == 0 { dictRemove(h, "Set-Cookie") } other { h["Set-Cookie"] = kept }
+        } other {
+            when startsWith(str(cur), "ez_session=") { dictRemove(h, "Set-Cookie") }
+        }
+        give nil
+    }
+
+    # Persist the request session and attach the session cookie to `h`.
+    # Returns the session id to carry forward.
+    #
+    # - Non-empty session: save under the existing id or mint a new one and
+    #   append Set-Cookie.
+    # - Empty session with an id (logout / clear_session / expired cookie):
+    #   delete the server-side record and expire the browser cookie. Without
+    #   this, clearing req["session"] or calling clear_session() left the old
+    #   record in the store, and the next request with the same cookie logged
+    #   the user straight back in.
+    # - regenerate_session(): retire the old id first, then issue a new one.
+    task _finishSession(req, h, sessionId) {
+        regenerated = false
+        when has_key(req, "__regenerate_session__") and req["__regenerate_session__"] {
+            when sessionId != nil { self.sessionStore.delete(sessionId) }
+            sessionId = nil
+            regenerated = true
+            self._removeSessionCookie(h)
+            dictRemove(req, "__regenerate_session__")
+            dictRemove(req, "__clear_session__")
+        }
+        sKeys = keys(req["session"])
+        when len(sKeys) > 0 {
+            when sessionId == nil {
+                sessionId = "sess_" + secure_token(32)
+            }
+            self.sessionStore.set(sessionId, req["session"])
+            cookie = "ez_session=" + sessionId + "; Path=/; HttpOnly; SameSite=Lax"
+            when self.sessionCookieSecure { cookie = cookie + "; Secure" }
+            when self.sessionTTL > 0 { cookie = cookie + "; Max-Age=" + str(self.sessionTTL) }
+            addHeader(h, "Set-Cookie", cookie)
+            dictRemove(req, "__clear_session__")
+        } other when sessionId != nil or regenerated {
+            when sessionId != nil { self.sessionStore.delete(sessionId) }
+            self._removeSessionCookie(h)
+            cookie = "ez_session=; Path=/; HttpOnly; SameSite=Lax"
+            when self.sessionCookieSecure { cookie = cookie + "; Secure" }
+            cookie = cookie + "; Max-Age=0"
+            addHeader(h, "Set-Cookie", cookie)
+            dictRemove(req, "__clear_session__")
+            sessionId = nil
+        }
+        give sessionId
+    }
+
+    # Run every after() hook against a response dictionary; returns the final
+    # (possibly replaced) response.
+    task _runAfter(req, res) {
+        aRes = res
+        get af in self.afterHooks {
+            replaced = af(req, aRes)
+            when typeOf(replaced) == "dictionary" { aRes = replaced }
+        }
+        give aRes
+    }
+
+    task _connectionHeader(req) {
+        when not self.keep_alive or WebUtils.wantsClose(req) { give "close" }
+        give "keep-alive"
+    }
+
+    # Serialise and send a complete response. All lengths are BYTE lengths:
+    # len() counts characters, so passing it to the native layer truncated
+    # every non-ASCII body. When headRequest is true the Content-Length still
+    # describes the body a GET would return, but the body itself is omitted.
+    task _sendResponse(req, status, h, b, headRequest = false) {
+        when typeOf(h) != "dictionary" and typeOf(h) != "dict" { h = {} }
+        when not has_key(h, "Server") { h["Server"] = "EZ Web Framework" }
+        when not has_key(h, "Connection") { h["Connection"] = self._connectionHeader(req) }
+        statusPhrase = "OK"
+        when has_key(WebUtils.HTTP_STATUS, status) { statusPhrase = WebUtils.HTTP_STATUS[status] }
+        respChunks = ["HTTP/1.1 ", str(status), " ", statusPhrase, "\r\n", emitHeaderLines(h)]
+        when status != 204 {
+            push(respChunks, "Content-Length: " + str(WebUtils.byteLength(b)) + "\r\n")
+        }
+        push(respChunks, "\r\n")
+        when status != 204 and not headRequest { push(respChunks, b) }
+        respStr = join(respChunks, "")
+        when self.debug { out "[ez.web] " + str(status) + " -> " + str(WebUtils.byteLength(respStr)) + " bytes" }
+        os_call(HttpAccelFFI.respond, "int", req["id"], respStr, WebUtils.byteLength(respStr))
+        give nil
+    }
+
+    # Build the 500 response dictionary, honouring on_500()/on_error(500).
+    # Shared by the live pipeline and test_request so both behave the same.
+    task _buildError500(req, err) {
+        eb = "<h1>500 Internal Server Error</h1>"
+        eStatus = 500
+        eHdrs = {"Content-Type": "text/html"}
+        h500 = self.errorHandlers["500"]
+        when typeOf(h500) != "nil" {
+            try {
+                cres = h500(req, err)
+                when typeOf(cres) == "dictionary" or typeOf(cres) == "dict" {
+                    when has_key(cres, "status") { eStatus = cres["status"] }
+                    when has_key(cres, "body") {
+                        bd = cres["body"]
+                        when typeOf(bd) == "dictionary" or typeOf(bd) == "array" or typeOf(bd) == "dict" {
+                            eb = to_json(bd)
+                            eHdrs["Content-Type"] = "application/json"
+                        } other { eb = str(bd) }
+                    } other { eb = "" }
+                    when has_key(cres, "headers") {
+                        ch = cres["headers"]
+                        get hk in keys(ch) { eHdrs[hk] = ch[hk] }
+                    }
+                } other { eb = str(cres) }
+            } catch e3 {
+                # A broken error handler must not stop us answering.
+                when self.debug { out "ERROR in on_500 handler: " + str(e3) }
+            }
+        }
+        give {"status": eStatus, "headers": eHdrs, "body": eb}
     }
     
     # These all return the handler so they double as decorators:
@@ -1066,16 +1308,27 @@ export model WebApp {
     task serve_static(url_prefix, folder_path) {
         while endsWith(url_prefix, "/") { url_prefix = substr(url_prefix, 0, len(url_prefix) - 1) }
         while endsWith(folder_path, "/") { folder_path = substr(folder_path, 0, len(folder_path) - 1) }
-        
-        self._addRoute("GET", url_prefix + "/<file>", |req| {
+
+        # <path:file> rather than <file>: nested assets (/static/css/app.css)
+        # used to 404 because a single-segment parameter cannot cross "/".
+        self._addRoute("GET", url_prefix + "/<path:file>", |req| {
             fileName = req["params"]["file"]
-            # Reject traversal AND separators. `<file>` is a single URL segment,
-            # but the value is percent-DECODED after the split, so "%2F" arrives
-            # here as "/" and could escape folder_path even without a "..".
-            when indexOf(fileName, "..") != -1 { give {"status": 403, "body": "Forbidden"} }
-            when indexOf(fileName, "/") != -1 or indexOf(fileName, "\\") != -1 or indexOf(fileName, ":") != -1 {
+            # Reject traversal. The value is percent-DECODED per segment, so
+            # "%2F" can arrive as "/", and "%5C"/".." must be refused here.
+            # Subdirectories are allowed; each path component must be ordinary.
+            when len(fileName) == 0 { give {"status": 404, "body": "File Not Found"} }
+            when indexOf(fileName, "\\") != -1 or indexOf(fileName, ":") != -1 or indexOf(fileName, chr(0)) != -1 {
                 give {"status": 403, "body": "Forbidden"}
             }
+            fparts = split(fileName, "/")
+            pi = 0
+            badPath = false
+            while pi < len(fparts) {
+                part = fparts[pi]
+                when part == ".." or part == "." or part == "" { badPath = true }
+                pi = pi + 1
+            }
+            when badPath { give {"status": 403, "body": "Forbidden"} }
             fullFile = folder_path + "/" + fileName
             when not file_exists(fullFile) { give {"status": 404, "body": "File Not Found"} }
 
@@ -1091,7 +1344,14 @@ export model WebApp {
                 "Cache-Control": "public, max-age=" + str(self.static_max_age)
             }
             when has_key(req["headers"], "if-none-match") {
-                when str(req["headers"]["if-none-match"]) == etag {
+                inm = trim(str(req["headers"]["if-none-match"]))
+                matched = inm == "*"
+                when not matched {
+                    get candidate in split(inm, ",") {
+                        when trim(candidate) == etag { matched = true }
+                    }
+                }
+                when matched {
                     give { "status": 304, "body": "", "headers": cacheHdrs }
                 }
             }
@@ -1156,7 +1416,7 @@ export model WebApp {
             # and capped; set app.static_cache_max = 0 to disable caching.
             # A stale entry is replaced in place, so refreshing an already-cached
             # file does not need to fit under the cap.
-            when self.static_cache_max > 0 {
+            when self.static_cache_max > 0 and WebUtils.byteLength(content) <= self.static_cache_max_file_bytes {
                 when has_key(self.static_cache, fullFile) or len(keys(self.static_cache)) < self.static_cache_max {
                     self.static_cache[fullFile] = { "etag": etag, "resp": resp }
                 }
@@ -1167,7 +1427,8 @@ export model WebApp {
     
     task _addRoute(method, pathPattern, handler) {
         parts = split(pathPattern, "/")
-        self.routes[method + "_" + pathPattern] = { "pattern": parts, "handler": handler }
+        self.routeSeq = self.routeSeq + 1
+        self.routes[method + "_" + pathPattern] = { "pattern": parts, "handler": handler, "seq": self.routeSeq }
     }
     
     # Two calling styles, same method:
@@ -1202,6 +1463,7 @@ export model WebApp {
     task _matchRoute(method, reqParts) {
         routeKeys = keys(self.routes)
         bestScore = -1
+        bestSeq = 2147483647
         bestRoute = nil
         bestParams = {}
         i_route = 0
@@ -1281,10 +1543,20 @@ export model WebApp {
                         }
                         when is_match { i = i + 1 }
                     }
-                    when is_match and staticCount > bestScore {
-                        bestScore = staticCount
-                        bestRoute = routeObj
-                        bestParams = tempParams
+                    when is_match {
+                        routeSeq = 0
+                        when has_key(routeObj, "seq") { routeSeq = routeObj["seq"] }
+                        # Equal scores break by registration order (lower seq),
+                        # not dictionary hash order, so routing stays stable.
+                        better = false
+                        when staticCount > bestScore { better = true }
+                        other when staticCount == bestScore and routeSeq < bestSeq { better = true }
+                        when better {
+                            bestScore = staticCount
+                            bestSeq = routeSeq
+                            bestRoute = routeObj
+                            bestParams = tempParams
+                        }
                     }
                 }
             }
@@ -1402,8 +1674,16 @@ export model WebApp {
         req = {}
         req["id"] = -1
         req["method"] = upper(str(method))
-        req["path"] = str(path)
-        req["fullPath"] = str(path)
+        fullTarget = str(path)
+        req["fullPath"] = fullTarget
+        qMark = indexOf(fullTarget, "?")
+        reqPath = fullTarget
+        rawQuery = ""
+        when qMark != -1 {
+            reqPath = substr(fullTarget, 0, qMark)
+            rawQuery = substr(fullTarget, qMark + 1, len(fullTarget) - (qMark + 1))
+        }
+        req["path"] = reqPath
         req["ip"] = "127.0.0.1"
         req["body"] = ""
         when has_key(opts, "body") { req["body"] = str(opts["body"]) }
@@ -1412,7 +1692,19 @@ export model WebApp {
             get hk in keys(opts["headers"]) { req["headers"][lower(str(hk))] = opts["headers"][hk] }
         }
         req["query"] = {}
-        when has_key(opts, "query") { req["query"] = opts["query"] }
+        when rawQuery != "" {
+            get pair in split(rawQuery, "&") {
+                eq = indexOf(pair, "=")
+                when eq != -1 {
+                    req["query"][WebUtils.decodeUrl(substr(pair, 0, eq))] = WebUtils.decodeUrl(substr(pair, eq + 1, len(pair) - (eq + 1)))
+                } other {
+                    req["query"][WebUtils.decodeUrl(pair)] = ""
+                }
+            }
+        }
+        when has_key(opts, "query") {
+            get qk in keys(opts["query"]) { req["query"][qk] = opts["query"][qk] }
+        }
         req["form"] = {}
         when has_key(opts, "form") { req["form"] = opts["form"] }
         req["files"] = {}
@@ -1434,21 +1726,56 @@ export model WebApp {
         when typeOf(found) != "nil" { req["params"] = found["params"] }
 
         result = nil
-        i_mid = 0
-        while i_mid < len(self.middlewares) {
-            m_res = self.middlewares[i_mid](req, resObj)
-            when m_res != nil { result = m_res  i_mid = len(self.middlewares) }
-            other { i_mid = i_mid + 1 }
+        handlerError = nil
+        try {
+            i_mid = 0
+            while i_mid < len(self.middlewares) {
+                m_res = self.middlewares[i_mid](req, resObj)
+                when m_res != nil { result = m_res  i_mid = len(self.middlewares) }
+                other { i_mid = i_mid + 1 }
+            }
+            when result == nil and typeOf(found) != "nil" {
+                result = found["route"]["handler"](req)
+            }
+        }
+        catch e {
+            handlerError = e
+        }
+        when typeOf(handlerError) != "nil" {
+            errRes = self._buildError500(req, handlerError)
+            # Run after hooks once, below, like every other response.
+            resObj["headers"] = {}
+            result = errRes
         }
 
         status = 200
         body = ""
         hdrs = resObj["headers"]
 
-        when result == nil and typeOf(found) != "nil" {
-            result = found["route"]["handler"](req)
+        when typeOf(result) == "nil" {
+            # Trailing-slash redirect, same as the live pipeline.
+            when typeOf(found) == "nil" and not self.strict_slashes {
+                altPath = nil
+                p0 = req["path"]
+                when len(p0) > 1 and endsWith(p0, "/") { altPath = substr(p0, 0, len(p0) - 1) }
+                other when p0 != "/" { altPath = p0 + "/" }
+                when typeOf(altPath) != "nil" {
+                    when typeOf(self._matchRoute(req["method"], split(altPath, "/"))) != "nil" {
+                        loc = altPath
+                        qKeys = keys(req["query"])
+                        when len(qKeys) > 0 {
+                            qs = ""
+                            get qk in qKeys {
+                                when qs != "" { qs = qs + "&" }
+                                qs = qs + WebUtils.encodeUrl(str(qk)) + "=" + WebUtils.encodeUrl(str(req["query"][qk]))
+                            }
+                            loc = loc + "?" + qs
+                        }
+                        result = {"status": 308, "headers": {"Location": loc}, "body": ""}
+                    }
+                }
+            }
         }
-
         when typeOf(result) == "nil" {
             # Nothing matched and no middleware answered: same 404/405 decision
             # the live pipeline makes.
@@ -1459,12 +1786,17 @@ export model WebApp {
             when has_key(self.errorHandlers, str(status)) { custom = self.errorHandlers[str(status)] }
             when typeOf(custom) != "nil" {
                 cres = custom(req)
-                when typeOf(cres) == "dictionary" {
+                when typeOf(cres) == "dictionary" or typeOf(cres) == "dict" {
                     when has_key(cres, "status") { status = cres["status"] }
-                    when has_key(cres, "body") { body = str(cres["body"]) }
+                    when has_key(cres, "body") { body = str(cres["body"]) } other { body = "" }
+                    when has_key(cres, "headers") {
+                        ch = cres["headers"]
+                        get hk in keys(ch) { hdrs[hk] = ch[hk] }
+                    }
                 } other { body = str(cres) }
             } other {
-                body = "<h1>" + str(status) + "</h1>"
+                body = "<h1>404 Not Found</h1>"
+                when status == 405 { body = "<h1>405 Method Not Allowed</h1>" }
             }
         } other when typeOf(result) == "string" {
             body = result
@@ -1489,7 +1821,7 @@ export model WebApp {
             replaced = af(req, aRes)
             when typeOf(replaced) == "dictionary" { aRes = replaced }
         }
-        when headOnly { aRes["body"] = "" }
+        when headOnly or req["method"] == "HEAD" { aRes["body"] = "" }
         aRes["request"] = req
         give aRes
     }
@@ -1596,8 +1928,13 @@ export model WebApp {
         req = {}
         req["id"] = req_id
         req["method"] = method
-        req["path"] = path
+        # The C++ side passes the full request target (path + query); keep the
+        # raw target in fullPath and split the query off for req["path"].
         req["fullPath"] = path
+        qPos = indexOf(path, "?")
+        reqPath = path
+        when qPos != -1 { reqPath = substr(path, 0, qPos) }
+        req["path"] = reqPath
         req["body"] = body
         # Real peer address from accept(), so handlers and the rate limiter can
         # finally tell clients apart.
@@ -1611,59 +1948,70 @@ export model WebApp {
         req["session"] = {}
 
         try {
-            when self.debug { out "[ez.web] " + method + " " + path + " from " + str(client_ip) }
+            when self.debug { out "[ez.web] " + method + " " + reqPath + " from " + str(client_ip) }
             # form/params/cookies/session were initialised above, before the try.
             req["headers"] = parse_json(headers_json)
             req["query"] = parse_json(query_json)
 
             headers = req["headers"]
             inst = self
+            req["__app__"] = inst
 
             # Repair a body that lost bytes crossing the FFI.
             #
             # `body` arrives as a C string, so it ends at the first NUL. Compare
-            # what we got against the declared Content-Length: if they disagree,
-            # the body was binary and got cut short, so pull the real bytes over
-            # by pointer+length. Text requests -- the overwhelming majority --
-            # match on the first check and pay nothing.
-            #
-            # Doing this here means req["body"], req["form"] and req["files"] are
-            # all built from the true bytes, so file uploads finally work for
-            # binary formats.
+            # the actual BYTE length (not len(), which counts characters) against
+            # the declared Content-Length: if they disagree, the body was cut
+            # short, so pull the real bytes over by pointer+length.
             when has_key(headers, "content-length") {
                 # num() raises on a non-numeric string rather than returning nil,
                 # and Content-Length is client-supplied, so guard it.
                 declared = -1
                 try { declared = num(str(headers["content-length"])) } catch (ce) { declared = -1 }
-                when declared > 0 and len(body) != declared {
+                when declared > 0 and WebUtils.byteLength(body) != declared {
                     raw = request_body_raw(req)
-                    when len(raw) > len(body) { body = raw }
+                    when WebUtils.byteLength(raw) > WebUtils.byteLength(body) { body = raw }
                 }
             }
             req["body"] = body
 
             when has_key(headers, "content-type") {
                 cType = headers["content-type"]
-                when indexOf(cType, "application/x-www-form-urlencoded") != -1 {
+                cTypeLower = lower(str(cType))
+                when indexOf(cTypeLower, "application/x-www-form-urlencoded") != -1 {
                     fPairs = split(body, "&")
                     get pair in fPairs {
                         eIdx = indexOf(pair, "=")
                         when eIdx != -1 { req["form"][WebUtils.decodeUrl(substr(pair, 0, eIdx))] = WebUtils.decodeUrl(substr(pair, eIdx + 1, len(pair) - (eIdx + 1))) }
                         other { req["form"][WebUtils.decodeUrl(pair)] = true }
                     }
-                } other when indexOf(cType, "multipart/form-data") != -1 {
-                    bIdx = indexOf(cType, "boundary=")
+                } other when indexOf(cTypeLower, "multipart/form-data") != -1 {
+                    bIdx = indexOf(cTypeLower, "boundary=")
                     when bIdx != -1 {
-                        boundary = "--" + substr(cType, bIdx + 9, len(cType) - (bIdx + 9))
+                        # boundary may be quoted ("...") or followed by other
+                        # parameters (; charset=...). Take just its value.
+                        boundaryVal = substr(cType, bIdx + 9, len(cType) - (bIdx + 9))
+                        semi = indexOf(boundaryVal, ";")
+                        when semi != -1 { boundaryVal = substr(boundaryVal, 0, semi) }
+                        boundaryVal = trim(boundaryVal)
+                        when len(boundaryVal) >= 2 and startsWith(boundaryVal, "\"") and endsWith(boundaryVal, "\"") {
+                            boundaryVal = substr(boundaryVal, 1, len(boundaryVal) - 2)
+                        }
+                        boundary = "--" + boundaryVal
                         parts = split(body, boundary)
                         get p in parts {
                             headEnd = indexOf(p, "\r\n\r\n")
                             when headEnd != -1 {
                                 pHead = substr(p, 0, headEnd)
-                                pBody = substr(p, headEnd + 4, len(p) - (headEnd + 4) - 2)
+                                bodyStart = headEnd + 4
+                                pBodyLen = len(p) - bodyStart
+                                # Each part ends with CRLF before the next boundary.
+                                when pBodyLen >= 2 { pBodyLen = pBodyLen - 2 }
+                                pBody = substr(p, bodyStart, pBodyLen)
                                 nIdx = indexOf(pHead, "name=\"")
                                 when nIdx != -1 {
                                     nEnd = indexOfSafe(pHead, "\"", nIdx + 6)
+                                    when nEnd == -1 { nEnd = len(pHead) }
                                     fieldName = substr(pHead, nIdx + 6, nEnd - (nIdx + 6))
                                     req["form"][fieldName] = pBody
 
@@ -1676,9 +2024,28 @@ export model WebApp {
                                     fIdx = indexOf(pHead, "filename=\"")
                                     when fIdx != -1 {
                                         fEnd = indexOfSafe(pHead, "\"", fIdx + 10)
-                                        upName = substr(pHead, fIdx + 10, fEnd - (fIdx + 10))
+                                        when fEnd == -1 { fEnd = len(pHead) }
+                                        rawName = substr(pHead, fIdx + 10, fEnd - (fIdx + 10))
+                                        # Strip any directory part from the
+                                        # client-supplied filename so common
+                                        # "save to uploads/ + filename" code
+                                        # cannot write outside uploads/.
+                                        rawName = WebUtils.sanitizeHeader(rawName)
+                                        rawName = replace(rawName, "\\", "/")
+                                        slashAt = -1
+                                        scan = 0
+                                        while scan < len(rawName) {
+                                            when substr(rawName, scan, 1) == "/" { slashAt = scan }
+                                            scan = scan + 1
+                                        }
+                                        when slashAt != -1 {
+                                            rawName = substr(rawName, slashAt + 1, len(rawName) - (slashAt + 1))
+                                        }
+                                        when rawName == "." or rawName == ".." { rawName = "" }
+                                        upName = rawName
                                         upType = "application/octet-stream"
-                                        ctIdx = indexOf(pHead, "Content-Type:")
+                                        pHeadLower = lower(pHead)
+                                        ctIdx = indexOf(pHeadLower, "content-type:")
                                         when ctIdx != -1 {
                                             ctEnd = indexOfSafe(pHead, "\r\n", ctIdx)
                                             when ctEnd == -1 { ctEnd = len(pHead) }
@@ -1687,7 +2054,7 @@ export model WebApp {
                                         req["files"][fieldName] = {
                                             "filename": upName,
                                             "contentType": upType,
-                                            "size": len(pBody),
+                                            "size": WebUtils.byteLength(pBody),
                                             "content": pBody
                                         }
                                     }
@@ -1716,6 +2083,7 @@ export model WebApp {
                     get hk in hKeys { req["session"][hk] = sData[hk] }
                 }
             }
+            req["__session_id__"] = sessionId
             
             handled = false
             routeKeys = keys(inst.routes)
@@ -1767,7 +2135,18 @@ export model WebApp {
                 # so the socket is already answered. Returning here is what stops
                 # the framework appending a second, complete HTTP response after
                 # the chunked one.
-                when typeOf(result) == "string" and result == STREAMED { give nil }
+                when typeOf(result) == "string" and result == STREAMED {
+                    # Stream headers were sent by stream_begin; flush any session
+                    # changes made after that point to the store as well. (A
+                    # new session cookie can only be sent if the handler set its
+                    # session before calling stream_begin, where stream_begin
+                    # attaches it to the response headers.)
+                    when has_key(req, "__session_id__") {
+                        sid = inst._finishSession(req, {}, req["__session_id__"])
+                        req["__session_id__"] = sid
+                    }
+                    give nil
+                }
 
                 # Binary/file responses stream from C++ (see WebUtils.isBinaryType).
                 # A handler returns {"__sendfile__": "<path>"} -- or calls
@@ -1777,10 +2156,10 @@ export model WebApp {
                     fpath = str(result["__sendfile__"])
                     fsize = os_call(HttpAccelFFI.fileSize, "int", fpath)
                     when fsize < 0 {
-                        fb = "<h1>404 Not Found</h1>"
-                        fLen = os_call(WebFFI.strlenFunc, "int", fb)
-                        fResp = "HTTP/1.1 404 Not Found\r\nServer: EZ Web Framework\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: " + str(fLen) + "\r\n\r\n" + fb
-                        os_call(HttpAccelFFI.respond, "int", req["id"], fResp, len(fResp))
+                        fMissHdrs = {}
+                        sessionId = inst._finishSession(req, fMissHdrs, sessionId)
+                        fRes = inst._runAfter(req, {"status": 404, "headers": {"Content-Type": "text/html"}, "body": "<h1>404 Not Found</h1>"})
+                        inst._sendResponse(req, fRes["status"], fRes["headers"], str(fRes["body"]), method == "HEAD")
                         give nil
                     }
                     fh = resObj["headers"]
@@ -1789,23 +2168,50 @@ export model WebApp {
                         get hk in keys(rh) { fh[hk] = rh[hk] }
                     }
                     when not has_key(fh, "Content-Type") { fh["Content-Type"] = WebUtils.contentTypeFor(fpath) }
+                    fStatus = 200
+                    when has_key(result, "status") { fStatus = result["status"] }
+                    # Session cookie + after hooks apply to file responses too;
+                    # previously send_file returned before both, dropping e.g.
+                    # useSecurityHeaders() and session updates.
+                    sessionId = inst._finishSession(req, fh, sessionId)
+                    fRes = inst._runAfter(req, {"status": fStatus, "headers": fh, "body": ""})
+                    fStatus = fRes["status"]
+                    fh = fRes["headers"]
+                    when typeOf(fh) != "dictionary" and typeOf(fh) != "dict" { fh = {} }
+                    when not has_key(fh, "Server") { fh["Server"] = "EZ Web Framework" }
+                    when not has_key(fh, "Connection") { fh["Connection"] = inst._connectionHeader(req) }
+                    isHead = method == "HEAD" or headOnly
 
                     # A range was negotiated: 206 with only the requested slice.
                     when has_key(result, "__range__") {
                         rg = result["__range__"]
-                        rhdr = "HTTP/1.1 206 Partial Content\r\nServer: EZ Web Framework\r\nConnection: close\r\n"
-                        rhdr = rhdr + emitHeaderLines(fh)
+                        rStatus = fStatus
+                        when rStatus == 200 { rStatus = 206 }
+                        rPhrase = "Partial Content"
+                        when has_key(WebUtils.HTTP_STATUS, rStatus) { rPhrase = WebUtils.HTTP_STATUS[rStatus] }
+                        rhdr = "HTTP/1.1 " + str(rStatus) + " " + rPhrase + "\r\n" + emitHeaderLines(fh)
                         rhdr = rhdr + "Content-Length: " + str(rg["length"]) + "\r\n\r\n"
                         when self.debug { out "[ez.web] sendfile range " + fpath + " " + str(rg["start"]) + "-" + str(rg["end"]) }
-                        os_call(HttpAccelFFI.sendFileRange, "int", req["id"], rhdr, fpath, rg["start"], rg["length"])
+                        when isHead {
+                            os_call(HttpAccelFFI.respond, "int", req["id"], rhdr, WebUtils.byteLength(rhdr))
+                        } other {
+                            os_call(HttpAccelFFI.sendFileRange, "int", req["id"], rhdr, fpath, rg["start"], rg["length"])
+                        }
                         give nil
                     }
 
-                    fhdr = "HTTP/1.1 200 OK\r\nServer: EZ Web Framework\r\nConnection: close\r\n"
-                    fhdr = fhdr + emitHeaderLines(fh)
+                    fPhrase = "OK"
+                    when has_key(WebUtils.HTTP_STATUS, fStatus) { fPhrase = WebUtils.HTTP_STATUS[fStatus] }
+                    fhdr = "HTTP/1.1 " + str(fStatus) + " " + fPhrase + "\r\n" + emitHeaderLines(fh)
                     fhdr = fhdr + "Content-Length: " + str(fsize) + "\r\n\r\n"
                     when self.debug { out "[ez.web] sendfile " + fpath + " (" + str(fsize) + " bytes)" }
-                    os_call(HttpAccelFFI.sendFile, "int", req["id"], fhdr, fpath)
+                    when isHead {
+                        # HEAD gets the headers (including the real file length)
+                        # and no body.
+                        os_call(HttpAccelFFI.respond, "int", req["id"], fhdr, WebUtils.byteLength(fhdr))
+                    } other {
+                        os_call(HttpAccelFFI.sendFile, "int", req["id"], fhdr, fpath)
+                    }
                     give nil
                 }
 
@@ -1847,7 +2253,9 @@ export model WebApp {
                     when not has_key(h, "Content-Type") { h["Content-Type"] = "text/html" }
                 }
                 
-                when has_key(h, "Content-Type") and h["Content-Type"] == "text/html" and has_key(req["session"], "_flashes") {
+                ct = ""
+                when has_key(h, "Content-Type") { ct = lower(str(h["Content-Type"])) }
+                when startsWith(ct, "text/html") and has_key(req["session"], "_flashes") {
                     flashes = req["session"]["_flashes"]
                     when len(flashes) > 0 {
                         flash_html = ""
@@ -1866,7 +2274,7 @@ export model WebApp {
                             flash_html = flash_html + "<div class='alert' style='padding:1rem;margin-bottom:1rem;border:1px solid;border-radius:0.5rem;" + style + "'>" + WebUtils.escapeHtml(msg) + "</div>"
                         }
                         req["session"]["_flashes"] = []
-                        
+
                         bIdx = indexOf(b, "<body")
                         when bIdx != -1 {
                             bEnd = indexOfSafe(b, ">", bIdx)
@@ -1876,93 +2284,22 @@ export model WebApp {
                         }
                     }
                 }
-                
-                # regenerate_session() asked for a fresh id: retire the old one
-                # server-side (so a fixed/stolen id stops working) and fall
-                # through to minting a new one below.
-                when has_key(req, "__regenerate_session__") and req["__regenerate_session__"] {
-                    when sessionId != nil { inst.sessionStore.delete(sessionId) }
-                    sessionId = nil
-                    dictRemove(req, "__regenerate_session__")
-                    # The old cookie must be replaced, not kept.
-                    when has_key(h, "Set-Cookie") { dictRemove(h, "Set-Cookie") }
-                }
 
-                sKeys = keys(req["session"])
-                when len(sKeys) > 0 {
-                    when sessionId == nil {
-                        # Session ids MUST be unguessable: anyone who can predict
-                        # one can hijack that session by sending it as a cookie.
-                        # This used to be "sess_" + clock() + "_" + counter --
-                        # a millisecond timestamp plus a small integer, which an
-                        # attacker can simply enumerate.
-                        inst.sessionCounter = inst.sessionCounter + 1
-                        sessionId = "sess_" + secure_token(32)
-                    }
-                    inst.sessionStore.set(sessionId, req["session"])
-                    # SameSite=Lax stops the cookie riding along on cross-site
-                    # form posts (CSRF) while still surviving normal navigation.
-                    #
-                    # Max-Age matches the store's TTL so the two agree on when a
-                    # session is over. Without it this was a pure session cookie:
-                    # it outlived the server-side record whenever the browser
-                    # stayed open, and the browser kept presenting an id the
-                    # store had already expired.
-                    #
-                    # Appended, not guarded on "is Set-Cookie absent". The old
-                    # check skipped the session cookie entirely whenever the
-                    # handler had set any cookie of its own, so calling
-                    # set_cookie() anywhere in a request quietly dropped the
-                    # session and logged the user out on the next click.
-                    cookie = "ez_session=" + sessionId + "; Path=/; HttpOnly; SameSite=Lax"
-                    when inst.sessionTTL > 0 { cookie = cookie + "; Max-Age=" + str(inst.sessionTTL) }
-                    addHeader(h, "Set-Cookie", cookie)
-                }
-                
+                # Persist the session, rotate/retire ids on regenerate_session(),
+                # and clear the record + expire the cookie on logout/clear_session.
+                sessionId = inst._finishSession(req, h, sessionId)
+
                 # after_request hooks. Run for matched routes here and for
                 # 404/405/500 further down, so "every response" really means
                 # every response. A hook may mutate res in place or return a
                 # replacement.
-                aRes = { "status": status, "headers": h, "body": b }
-                get af in inst.afterHooks {
-                    replaced = af(req, aRes)
-                    when typeOf(replaced) == "dictionary" { aRes = replaced }
-                }
+                aRes = inst._runAfter(req, {"status": status, "headers": h, "body": b})
                 status = aRes["status"]
                 h = aRes["headers"]
                 b = str(aRes["body"])
 
-                statusPhrase = "OK"
-                when has_key(WebUtils.HTTP_STATUS, status) { statusPhrase = WebUtils.HTTP_STATUS[status] }
-
-                respChunks = ["HTTP/1.1 ", str(status), " ", statusPhrase, "\r\n"]
-                when not has_key(h, "Server") { h["Server"] = "EZ Web Framework" }
-                # Honour HTTP/1.1's persistent-connection default instead of
-                # hardcoding "close" on every response, which forced a fresh TCP
-                # handshake (and a fresh server thread) for every single request.
-                # The C++ side treats this header as the source of truth for
-                # whether to reuse the socket.
-                when not has_key(h, "Connection") {
-                    h["Connection"] = "close"
-                    when inst.keep_alive and not WebUtils.wantsClose(req) { h["Connection"] = "keep-alive" }
-                }
-                
-                push(respChunks, emitHeaderLines(h))
-
-                byteLen = os_call(WebFFI.strlenFunc, "int", b)
-                push(respChunks, "Content-Length: ")
-                push(respChunks, str(byteLen))
-                push(respChunks, "\r\n\r\n")
-                # HEAD answered from a GET route: send the headers the GET would
-                # have sent, including its Content-Length, but no body. The
-                # length must describe what a GET WOULD return, which is why it
-                # is computed before the body is dropped.
-                when not headOnly { push(respChunks, b) }
-
-
-                respStr = join(respChunks, "")
-                when self.debug { out "[ez.web] " + str(status) + " -> " + str(len(respStr)) + " bytes" }
-                os_call(HttpAccelFFI.respond, "int", req["id"], respStr, len(respStr))
+                suppressHead = headOnly or method == "HEAD"
+                inst._sendResponse(req, status, h, b, suppressHead)
             }
             
             when not handled {
@@ -1983,28 +2320,36 @@ export model WebApp {
                     when m_res != nil { mwRes = m_res  i_mid = len(inst.middlewares) }
                     other { i_mid = i_mid + 1 }
                 }
-                when typeOf(mwRes) == "dictionary" {
+                when typeOf(mwRes) == "dictionary" or typeOf(mwRes) == "dict" or typeOf(mwRes) == "string" {
                     mStatus = 200
-                    when has_key(mwRes, "status") { mStatus = mwRes["status"] }
                     mBody = ""
-                    when has_key(mwRes, "body") { mBody = str(mwRes["body"]) }
                     mHdrs = resObj["headers"]
-                    when has_key(mwRes, "headers") {
-                        rh = mwRes["headers"]
-                        get hk in keys(rh) { mHdrs[hk] = rh[hk] }
+                    when typeOf(mwRes) == "string" {
+                        mBody = mwRes
+                    } other {
+                        when has_key(mwRes, "status") { mStatus = mwRes["status"] }
+                        when has_key(mwRes, "body") {
+                            bd = mwRes["body"]
+                            when typeOf(bd) == "dictionary" or typeOf(bd) == "array" or typeOf(bd) == "dict" {
+                                mBody = to_json(bd)
+                                when not has_key(mHdrs, "Content-Type") { mHdrs["Content-Type"] = "application/json" }
+                            } other { mBody = str(bd) }
+                        }
+                        when has_key(mwRes, "headers") {
+                            rh = mwRes["headers"]
+                            get hk in keys(rh) { mHdrs[hk] = rh[hk] }
+                        }
                     }
-                    mPhrase = "OK"
-                    when has_key(WebUtils.HTTP_STATUS, mStatus) { mPhrase = WebUtils.HTTP_STATUS[mStatus] }
-                    mResp = "HTTP/1.1 " + str(mStatus) + " " + mPhrase + "\r\nServer: EZ Web Framework\r\nConnection: close\r\n"
-                    mResp = mResp + emitHeaderLines(mHdrs)
-                    # A 204 carries no body, and RFC 7230 says not to advertise a
-                    # length for one.
-                    when mStatus != 204 {
-                        mResp = mResp + "Content-Length: " + str(os_call(WebFFI.strlenFunc, "int", mBody)) + "\r\n"
-                    }
-                    mResp = mResp + "\r\n" + mBody
+                    # Middleware short-circuits get the same session handling,
+                    # after hooks (security headers, logging) and keep-alive /
+                    # HEAD treatment as handler responses.
+                    sessionId = inst._finishSession(req, mHdrs, sessionId)
+                    mRes = inst._runAfter(req, {"status": mStatus, "headers": mHdrs, "body": mBody})
+                    mStatus = mRes["status"]
+                    mHdrs = mRes["headers"]
+                    mBody = str(mRes["body"])
                     when self.debug { out "[ez.web] " + str(mStatus) + " -> middleware short-circuit" }
-                    os_call(HttpAccelFFI.respond, "int", req["id"], mResp, len(mResp))
+                    inst._sendResponse(req, mStatus, mHdrs, mBody, method == "HEAD")
                     give nil
                 }
 
@@ -2037,8 +2382,10 @@ export model WebApp {
                                 }
                                 loc = loc + "?" + qs
                             }
-                            rResp = "HTTP/1.1 308 Permanent Redirect\r\nServer: EZ Web Framework\r\nConnection: close\r\nLocation: " + loc + "\r\nContent-Length: 0\r\n\r\n"
-                            os_call(HttpAccelFFI.respond, "int", req["id"], rResp, len(rResp))
+                            rHdrs = {"Location": loc}
+                            sessionId = inst._finishSession(req, rHdrs, sessionId)
+                            rRes = inst._runAfter(req, {"status": 308, "headers": rHdrs, "body": ""})
+                            inst._sendResponse(req, rRes["status"], rRes["headers"], str(rRes["body"]), method == "HEAD")
                             give nil
                         }
                     }
@@ -2080,22 +2427,14 @@ export model WebApp {
                 }
                 when not has_key(errHdrs, "Content-Type") { errHdrs["Content-Type"] = "text/html" }
 
+                sessionId = inst._finishSession(req, errHdrs, sessionId)
                 # after_request runs on error responses too.
-                aRes = { "status": status404, "headers": errHdrs, "body": b }
-                get af in inst.afterHooks {
-                    replaced = af(req, aRes)
-                    when typeOf(replaced) == "dictionary" { aRes = replaced }
-                }
+                aRes = inst._runAfter(req, {"status": status404, "headers": errHdrs, "body": b})
                 status404 = aRes["status"]
                 errHdrs = aRes["headers"]
                 b = str(aRes["body"])
 
-                phrase = "Not Found"
-                when has_key(WebUtils.HTTP_STATUS, status404) { phrase = WebUtils.HTTP_STATUS[status404] }
-                byteLen = os_call(WebFFI.strlenFunc, "int", b)
-                respStr = "HTTP/1.1 " + str(status404) + " " + phrase + "\r\nServer: EZ Web Framework\r\nConnection: close\r\n" + emitHeaderLines(errHdrs) + "Content-Length: " + str(byteLen) + "\r\n\r\n" + b
-                when self.debug { out "[ez.web] " + str(status404) + " -> " + str(len(respStr)) + " bytes" }
-                os_call(HttpAccelFFI.respond, "int", req["id"], respStr, len(respStr))
+                inst._sendResponse(req, status404, errHdrs, b, method == "HEAD")
             }
         } catch e {
             # A handler that throws MUST still answer the socket. The C++ side
@@ -2105,25 +2444,10 @@ export model WebApp {
             # http_server_stop() waits on g_active_handlers, so it would hang
             # forever. Send a 500 so the client sees a real error and the C++ side
             # can reclaim the connection.
-            out "ERROR in _handleCallback: " + str(e)
+            when self.debug { out "ERROR in _handleCallback: " + str(e) }
             try {
-                # Honour on_500() if one is registered -- like on_404() this was
-                # stored and never consulted.
-                eb = "<h1>500 Internal Server Error</h1>"
-                h500 = self.errorHandlers["500"]
-                when typeOf(h500) != "nil" {
-                    try {
-                        cres = h500(req, e)
-                        when typeOf(cres) == "dictionary" and has_key(cres, "body") { eb = str(cres["body"]) }
-                        other { eb = str(cres) }
-                    } catch e3 {
-                        # A broken error handler must not stop us answering.
-                        out "ERROR in on_500 handler: " + str(e3)
-                    }
-                }
-                eLen = os_call(WebFFI.strlenFunc, "int", eb)
-                eResp = "HTTP/1.1 500 Internal Server Error\r\nServer: EZ Web Framework\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: " + str(eLen) + "\r\n\r\n" + eb
-                os_call(HttpAccelFFI.respond, "int", req_id, eResp, len(eResp))
+                aRes = self._runAfter(req, self._buildError500(req, e))
+                self._sendResponse(req, aRes["status"], aRes["headers"], str(aRes["body"]), req["method"] == "HEAD")
             } catch e2 {
                 out "ERROR sending 500: " + str(e2)
             }

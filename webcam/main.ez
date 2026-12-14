@@ -116,7 +116,7 @@ export task listDrivers() {
 
 // --- session -------------------------------------------------------------
 // One WebcamSession = one camera. Create as many as you have cameras for.
-model WebcamSession {
+export model WebcamSession {
     hidden hwndParent = 0
     hidden hwndCap = 0
     hidden recording = false

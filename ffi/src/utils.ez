@@ -43,7 +43,7 @@ export task alloc(size) {
 // Caller must call .free() when done.
 export task c_string(text) {
     s      = str(text)
-    rawPtr = os_alloc(len(s) + 1)
+    rawPtr = os_alloc(len(buffer(s)) + 1)
     when rawPtr == 0 {
         throw FFIError("c_string: out of memory")
     }

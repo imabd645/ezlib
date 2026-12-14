@@ -1,7 +1,7 @@
 {
   "name": "odoox",
-  "version": "0.1.7",
-  "description": "Odoo JSON-RPC client for EZ. Chainable search_read/write builder over the classic /jsonrpc common+object API.",
+  "version": "0.2.0",
+  "description": "Odoo JSON-RPC client for EZ. Chainable read/write/delete builders over the classic /jsonrpc API (plus cookie web sessions), safe condition parsing, read-only retries with backoff, and typed exceptions.",
   "author": "Abdullah Masood",
   "main": "main.ez",
   "license": "MIT",
@@ -15,8 +15,6 @@
   ],
   "repository": "https://github.com/imabd645/EZ",
   "dependencies": {
-    "csv": "^1.0.1",
     "httpx": "^1.0.1"
-    
   }
 }

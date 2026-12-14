@@ -185,6 +185,85 @@ check("typeOf(3) is integer, not number", typeOf(3), "integer")
 deep = TemplateEngine.render("{% include \"__nonexistent__.html\" %}", {"__base_dir__": "."})
 check("missing include reports, does not crash", indexOf(deep, "[Error:") != -1, true)
 
+# --- Byte lengths, escaping and header safety ------------------------------
+check("byteLength counts UTF-8 bytes", WebUtils.byteLength("café 日本"), 12)
+check("byteLength matches len for ASCII", WebUtils.byteLength("hello"), 5)
+check("sanitizeHeader strips CRLF", WebUtils.sanitizeHeader("a\r\nX-Evil: 1"), "aX-Evil: 1")
+lines = emitHeaderLines({"X-A": "ok\r\nInjected: yes"})
+check("emitHeaderLines cannot inject a header", indexOf(lines, "\r\nInjected") == -1, true)
+resInj = {"headers": {}}
+set_cookie(resInj, "tok", "a; Path=/evil")
+cInj = str(resInj["headers"]["Set-Cookie"])
+check("cookie value cannot inject attributes", indexOf(cInj, "; Path=/evil") == -1, true)
+
+# --- Template escaping and unicode escapes ---------------------------------
+check("template escapes single quotes",
+      TemplateEngine.render("<a title='{{ q }}'>x</a>", {"q": "it's"}),
+      "<a title='it&#39;s'>x</a>")
+jsonCtx = "{\"x\":\"" + chr(92) + "u00e9\"}"
+ptrU = os_call(WebAccelFFI.render, "ptr", "{{ x }}", jsonCtx, "")
+uOut = os_read_string_ptr(ptrU)
+os_call(WebAccelFFI.freeBuf, "int", ptrU)
+check("template JSON parser handles \\u escapes", uOut, "é")
+
+# --- Session finish / logout / regenerate ----------------------------------
+sa = WebApp()
+hs = {}
+sidA = sa._finishSession({"session": {"user": "ana"}}, hs, nil)
+check("finishSession mints an id", startsWith(str(sidA), "sess_"), true)
+check("finishSession stores the session", sa.sessionStore.get(sidA)["user"], "ana")
+hs2 = {}
+sidB = sa._finishSession({"session": {}}, hs2, sidA)
+check("empty session expires the cookie", indexOf(str(hs2["Set-Cookie"]), "Max-Age=0") != -1, true)
+check("empty session deletes the server record", len(keys(sa.sessionStore.get(sidA))), 0)
+check("empty session returns nil id", typeOf(sidB), "nil")
+sa.sessionStore.set("oldid", {"user": "old"})
+hs3 = {"Set-Cookie": "theme=dark"}
+reqR = {"session": {"user": "bob"}}
+regenerate_session(reqR)
+sidR = sa._finishSession(reqR, hs3, "oldid")
+cjR = to_json(hs3["Set-Cookie"])
+check("regenerate deletes the old record", len(keys(sa.sessionStore.get("oldid"))), 0)
+check("regenerate keeps application cookies", indexOf(cjR, "theme=dark") != -1, true)
+check("regenerate removes the old session cookie", indexOf(cjR, "ez_session=oldid") == -1, true)
+check("regenerate issues a new session id", indexOf(cjR, str(sidR)) != -1, true)
+
+# --- FileSessionStore id validation ----------------------------------------
+fst = FileSessionStore(".")
+check("FileSessionStore rejects traversal ids", fst._validSid("../secret"), false)
+check("FileSessionStore rejects separators", fst._validSid("a/b"), false)
+check("FileSessionStore accepts generated ids", fst._validSid("sess_0123abcd"), true)
+check("FileSessionStore get traversal returns empty", len(keys(fst.get("../secret"))), 0)
+
+# --- test_request matches the live pipeline --------------------------------
+ta = WebApp()
+ta.get("/search", |req| { give "q=" + str(req["query"]["q"]) })
+ta.get("/users", |req| { give "users" })
+ta.get("/boom", |req| { throw "kaboom" })
+ta.on_500(|req, e| { give {"status": 503, "body": "caught", "headers": {"X-Err": "1"}} })
+ta.on_404(|req| { give {"status": 404, "body": "gone", "headers": {"X-404": "1"}} })
+ta.head("/headstr", |req| { give "abc" })
+ta.get("/a/<x>", |req| { give "first" })
+ta.get("/<y>/b", |req| { give "second" })
+
+tr = ta.test_request("GET", "/search?q=a%20b")
+check("test_request parses the query string", tr["body"], "q=a b")
+tr = ta.test_request("GET", "/users/")
+check("test_request trailing-slash redirect", tr["status"], 308)
+tr = ta.test_request("GET", "/nope")
+check("test_request custom 404 keeps headers", str(tr["headers"]["X-404"]), "1")
+tr = ta.test_request("GET", "/boom")
+check("test_request invokes on_500 status", tr["status"], 503)
+check("test_request invokes on_500 body", str(tr["body"]), "caught")
+tr = ta.test_request("HEAD", "/headstr")
+check("explicit HEAD response has no body", tr["body"], "")
+tr = ta.test_request("GET", "/a/b")
+check("equal-specificity routes use registration order", tr["body"], "first")
+tb = WebApp()
+tb.get("/<y>/b", |req| { give "second" })
+tb.get("/a/<x>", |req| { give "first" })
+check("route tie is deterministic when reversed", tb.test_request("GET", "/a/b")["body"], "second")
+
 out ""
 out "========================================"
 out " passed: " + str(passes) + "   failed: " + str(fails)

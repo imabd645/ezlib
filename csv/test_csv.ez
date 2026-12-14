@@ -126,7 +126,7 @@ checkEq("reports actual", bad[0]["got"], 3)
 out ""
 out "== files =="
 TMP = "_csv_test.csv"
-write(TMP, rows, ",", ["name", "age"])
+saveCsv(TMP, rows, ",", ["name", "age"])
 back = read(TMP)
 checkEq("write then read", back[0]["name"], "Abdullah")
 checkEq("row count preserved", len(back), 2)

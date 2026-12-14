@@ -46,7 +46,7 @@ task _rngInit() {
                     _rngIsOpenSSL = true
                     _rngHLibCrypto = h
                     _rngFRAND_bytes = os_get_func(h, "RAND_bytes")
-                    break
+                    escape
                 }
             } catch e {}
         }

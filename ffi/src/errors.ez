@@ -5,5 +5,18 @@
 //   MemoryError – memory-safety violations (double-free, use-after-free, etc.)
 // ============================================================================
 
-export model FFIError extends Exception {}
-export model MemoryError extends Exception {}
+export model FFIError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+    task toString() { give "FFIError: " + str(self.message) }
+}
+
+export model MemoryError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+    task toString() { give "MemoryError: " + str(self.message) }
+}

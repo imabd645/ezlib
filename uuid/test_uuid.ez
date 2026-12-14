@@ -51,7 +51,7 @@ repeat i = 0 to 99 {
     id = UUID.v4()
     when has_key(seen, id) {
         collision = true
-        break
+        escape
     }
     seen[id] = true
 }
@@ -97,7 +97,7 @@ repeat i = 0 to 99 {
 repeat i = 0 to 98 {
     when v7List[i] >= v7List[i + 1] {
         monotonic = false
-        break
+        escape
     }
 }
 assert(monotonic, "100 UUIDv7 generated in tight loop are strictly monotonically ascending")

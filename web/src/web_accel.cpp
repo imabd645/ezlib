@@ -77,6 +77,37 @@ class JsonParser {
         while (*p && isspace((unsigned char)*p)) p++;
     }
     
+    static void appendUtf8(std::string& out, unsigned int cp) {
+        if (cp <= 0x7F) out += (char)cp;
+        else if (cp <= 0x7FF) {
+            out += (char)(0xC0 | (cp >> 6));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else if (cp <= 0xFFFF) {
+            out += (char)(0xE0 | (cp >> 12));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else {
+            out += (char)(0xF0 | (cp >> 18));
+            out += (char)(0x80 | ((cp >> 12) & 0x3F));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        }
+    }
+
+    static bool hex4(const char* q, unsigned int& v) {
+        v = 0;
+        for (int i = 0; i < 4; i++) {
+            char c = q[i];
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return false;
+            v = (v << 4) | (unsigned)d;
+        }
+        return true;
+    }
+
     std::string parseString() {
         std::string res;
         if (*p != '"') return "";
@@ -84,6 +115,7 @@ class JsonParser {
         while (*p && *p != '"') {
             if (*p == '\\') {
                 p++;
+                if (!*p) break;
                 if (*p == '"') res += '"';
                 else if (*p == '\\') res += '\\';
                 else if (*p == '/') res += '/';
@@ -92,6 +124,23 @@ class JsonParser {
                 else if (*p == 'n') res += '\n';
                 else if (*p == 'r') res += '\r';
                 else if (*p == 't') res += '\t';
+                else if (*p == 'u') {
+                    unsigned int cp = 0;
+                    if (hex4(p + 1, cp)) {
+                        p += 4;
+                        // UTF-16 surrogate pair -> one code point.
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u') {
+                            unsigned int lo = 0;
+                            if (hex4(p + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                p += 6;
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            }
+                        }
+                        appendUtf8(res, cp);
+                    } else {
+                        res += 'u';
+                    }
+                }
                 else res += *p;
                 if (*p) p++;
             } else {
@@ -308,6 +357,7 @@ std::string resolve_var_str(const TemplateContext& ctx, std::string expression) 
             else if (c == '>') escaped += "&gt;";
             else if (c == '&') escaped += "&amp;";
             else if (c == '"') escaped += "&quot;";
+            else if (c == '\'') escaped += "&#39;";
             else escaped += c;
         }
         return escaped;
@@ -520,7 +570,7 @@ std::string render_ast(const std::string& tmpl, TemplateContext& ctx) {
                 incPath.erase(0, incPath.find_first_not_of(" \"\'\t\r\n"));
                 incPath.erase(incPath.find_last_not_of(" \"\'\t\r\n") + 1);
                 
-                std::string fullPath = ctx.baseDir + "/" + incPath;
+                std::string fullPath = ctx.baseDir.empty() ? incPath : (ctx.baseDir + "/" + incPath);
                 if (ctx.includeDepth >= MAX_INCLUDE_DEPTH) {
                     // Report the cycle instead of riding the stack into a crash.
                     result += "[Error: include depth exceeded at " + incPath +
@@ -560,65 +610,86 @@ extern "C" {
         }
         
         std::string t(tmpl);
-        
-        size_t extPos = t.find("{% extends ");
-        if (extPos != std::string::npos) {
+
+        // The parent template is cached across renders (it is read on every
+        // request that extends it). Entries record mtime + size so edits are
+        // picked up, and the cache is capped so arbitrary paths cannot grow it
+        // without bound. Inheritance may chain (child -> parent -> base); child
+        // blocks win over those supplied by a parent.
+        struct CachedTemplate { std::string text; long long mtime; long long size; };
+        static std::unordered_map<std::string, CachedTemplate> g_templateCache;
+        static std::mutex g_cacheMutex;
+        const size_t MAX_CACHED_TEMPLATES = 256;
+
+        for (int depth = 0; depth < 8; depth++) {
+            size_t extPos = t.find("{% extends ");
+            if (extPos == std::string::npos) break;
             size_t extEnd = t.find("%}", extPos);
-            if (extEnd != std::string::npos) {
-                std::string parentPath = t.substr(extPos + 11, extEnd - extPos - 11);
-                parentPath.erase(0, parentPath.find_first_not_of(" \"\'\t\r\n"));
-                parentPath.erase(parentPath.find_last_not_of(" \"\'\t\r\n") + 1);
-                
-                size_t bSearch = extEnd + 2;
-                while (bSearch < t.length()) {
-                    size_t bStart = t.find("{% block ", bSearch);
-                    if (bStart == std::string::npos) break;
-                    size_t bEnd = t.find("%}", bStart);
-                    if (bEnd == std::string::npos) break;
-                    
-                    std::string blockName = t.substr(bStart + 9, bEnd - bStart - 9);
-                    blockName.erase(0, blockName.find_first_not_of(" \t\r\n"));
-                    blockName.erase(blockName.find_last_not_of(" \t\r\n") + 1);
-                    
-                    size_t bClose = find_matching_tag(t, bEnd + 2, "{% block ", "{% endblock %}");
-                    if (bClose != std::string::npos) {
+            if (extEnd == std::string::npos) break;
+
+            std::string parentPath = t.substr(extPos + 11, extEnd - extPos - 11);
+            parentPath.erase(0, parentPath.find_first_not_of(" \"\'\t\r\n"));
+            parentPath.erase(parentPath.find_last_not_of(" \"\'\t\r\n") + 1);
+
+            size_t bSearch = extEnd + 2;
+            while (bSearch < t.length()) {
+                size_t bStart = t.find("{% block ", bSearch);
+                if (bStart == std::string::npos) break;
+                size_t bEnd = t.find("%}", bStart);
+                if (bEnd == std::string::npos) break;
+
+                std::string blockName = t.substr(bStart + 9, bEnd - bStart - 9);
+                blockName.erase(0, blockName.find_first_not_of(" \t\r\n"));
+                blockName.erase(blockName.find_last_not_of(" \t\r\n") + 1);
+
+                size_t bClose = find_matching_tag(t, bEnd + 2, "{% block ", "{% endblock %}");
+                if (bClose != std::string::npos) {
+                    // Keep the most-derived block definition.
+                    if (ctx.blocks.find(blockName) == ctx.blocks.end()) {
                         ctx.blocks[blockName] = t.substr(bEnd + 2, bClose - bEnd - 2);
-                        bSearch = t.find("%}", bClose) + 2;
-                    } else {
-                        break;
                     }
+                    bSearch = t.find("%}", bClose) + 2;
+                } else {
+                    break;
                 }
-                
-                std::string fullParentPath = ctx.baseDir + "/" + parentPath;
-                // The parent template is cached across renders (it is read on
-                // every request that extends it). The entry records the mtime it
-                // was read at: without that check the cache was never
-                // invalidated, so editing a base template had no effect until
-                // the process restarted.
-                struct CachedTemplate { std::string text; long long mtime; };
-                static std::unordered_map<std::string, CachedTemplate> g_templateCache;
-                static std::mutex g_cacheMutex;
+            }
 
-                struct _stat64 st;
-                bool haveStat = (_stat64(fullParentPath.c_str(), &st) == 0);
-                long long curMtime = haveStat ? (long long)st.st_mtime : -1;
+            std::string fullParentPath = ctx.baseDir.empty() ? parentPath : (ctx.baseDir + "/" + parentPath);
+            struct _stat64 st;
+            bool haveStat = (_stat64(fullParentPath.c_str(), &st) == 0);
+            long long curMtime = haveStat ? (long long)st.st_mtime : -1;
+            long long curSize = haveStat ? (long long)st.st_size : -1;
+            std::string nextText;
+            bool loaded = false;
 
-                {
-                    std::lock_guard<std::mutex> lock(g_cacheMutex);
-                    auto it = g_templateCache.find(fullParentPath);
-                    if (it != g_templateCache.end() && haveStat && it->second.mtime == curMtime) {
-                        t = it->second.text;
-                    } else {
-                        std::ifstream ifs(fullParentPath);
-                        if (ifs.is_open()) {
-                            t = std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                            if (haveStat) g_templateCache[fullParentPath] = CachedTemplate{t, curMtime};
-                        } else {
-                            t = "[TEMPLATE ERROR: Could not read parent template " + parentPath + "]";
+            {
+                std::lock_guard<std::mutex> lock(g_cacheMutex);
+                auto it = g_templateCache.find(fullParentPath);
+                if (it != g_templateCache.end() && haveStat &&
+                    it->second.mtime == curMtime && it->second.size == curSize) {
+                    nextText = it->second.text;
+                    loaded = true;
+                } else {
+                    std::ifstream ifs(fullParentPath);
+                    if (ifs.is_open()) {
+                        nextText = std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                        if (haveStat) {
+                            if (g_templateCache.find(fullParentPath) == g_templateCache.end() &&
+                                g_templateCache.size() >= MAX_CACHED_TEMPLATES) {
+                                g_templateCache.erase(g_templateCache.begin());
+                            }
+                            g_templateCache[fullParentPath] = CachedTemplate{nextText, curMtime, curSize};
                         }
+                        loaded = true;
                     }
                 }
             }
+
+            if (!loaded) {
+                t = "[TEMPLATE ERROR: Could not read parent template " + parentPath + "]";
+                break;
+            }
+            t = nextText;
         }
         
         std::string rendered = render_ast(t, ctx);

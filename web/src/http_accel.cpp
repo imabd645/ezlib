@@ -52,8 +52,8 @@ static std::map<int, Conn> g_active_sockets;
 static std::mutex g_sockets_mutex;
 static std::atomic<int> g_next_id{1};
 
-static bool g_server_running = false;
-static SOCKET g_listen_socket = INVALID_SOCKET;
+static std::atomic<bool> g_server_running{false};
+static std::atomic<SOCKET> g_listen_socket{INVALID_SOCKET};
 static std::atomic<int> g_active_handlers{0};
 
 // ── Tunables ────────────────────────────────────────────────────────────────
@@ -218,13 +218,21 @@ std::string url_decode(const std::string& str) {
 // JSON escaper
 std::string escape_json(const std::string& s) {
     std::string out;
-    for (char c : s) {
+    for (unsigned char c : s) {
         if (c == '"') out += "\\\"";
         else if (c == '\\') out += "\\\\";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
-        else out += c;
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c < 0x20) {
+            // Raw control characters are not legal inside a JSON string.
+            char buf[7];
+            snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+            out += buf;
+        }
+        else out += (char)c;
     }
     return out;
 }
@@ -297,6 +305,31 @@ static void strip_header(std::string& headers, const std::string& name) {
         lh = lower_copy(headers);
         pos = 0;
     }
+}
+
+// Normalise the Connection header of a response header block (status line +
+// header lines, no terminating blank line). The request's keep-alive setting
+// (HTTP version + client Connection header) is authoritative: a response that
+// claims keep-alive when the socket is about to close confuses clients. An
+// explicit Connection: close from EZ (app.keep_alive = false) also wins.
+static std::string normalize_connection_headers(std::string headers, bool req_keep_alive, bool* close_after) {
+    bool ez_close = contains_ci(headers, "connection: close", headers.size());
+    bool allow = req_keep_alive && !ez_close;
+    strip_header(headers, "Connection");
+    headers += allow ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    if (close_after) *close_after = !allow;
+    return headers;
+}
+
+// Same for a complete header string ending in "\r\n\r\n" (send_file,
+// send_file_range, streaming). Returns the normalised complete header block.
+static std::string normalize_header_block(const char* header_str, bool req_keep_alive, bool* close_after) {
+    std::string full = header_str ? header_str : "";
+    size_t sep = full.find("\r\n\r\n");
+    std::string headers = (sep == std::string::npos) ? full : full.substr(0, sep + 2);
+    headers = normalize_connection_headers(headers, req_keep_alive, close_after);
+    headers += "\r\n";
+    return headers;
 }
 
 static void set_socket_timeouts(SOCKET s, int recv_ms, int send_ms) {
@@ -411,44 +444,39 @@ void client_handler(SOCKET client_socket, std::string client_ip) {
 
     std::string headers_json = "";
     int content_length = 0;
+    bool has_content_length = false;
+    bool has_transfer_encoding = false;
     while (std::getline(stream, line) && line != "\r" && !line.empty()) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t colon = line.find(':');
         if (colon != std::string::npos) {
             std::string key = line.substr(0, colon);
             std::string val = line.substr(colon + 1);
-            
+
             // Trim key and val
             key.erase(0, key.find_first_not_of(" \t"));
             key.erase(key.find_last_not_of(" \t") + 1);
             val.erase(0, val.find_first_not_of(" \t"));
             val.erase(val.find_last_not_of(" \t") + 1);
-            
-            // Escape quotes in val
-            std::string escaped_val = "";
-            for (char c : val) {
-                if (c == '"') escaped_val += "\\\"";
-                else if (c == '\\') escaped_val += "\\\\";
-                else escaped_val += c;
-            }
-            
+
             // lowercase key
-            for (auto &c : key) c = std::tolower(c);
-            
+            for (auto &c : key) c = std::tolower((unsigned char)c);
+
             if (!headers_json.empty()) headers_json += ",";
-            headers_json += "\"" + key + "\":\"" + escaped_val + "\"";
-            
+            headers_json += "\"" + escape_json(key) + "\":\"" + escape_json(val) + "\"";
+
             if (key == "content-length") {
-                // std::stoi THROWS on a non-numeric or out-of-range value. This
-                // runs on a detached thread with no handler, so
-                // `Content-Length: abc` propagated out and called
-                // std::terminate() -- killing the entire server. Any client
-                // could do it with one request. Parse defensively instead and
-                // reject a malformed or oversized length with 400.
+                // Parse defensively: std::stoi throws on bad input, and this
+                // runs on a detached thread with no handler (std::terminate).
                 errno = 0;
                 char* endp = nullptr;
                 long long parsed = std::strtoll(val.c_str(), &endp, 10);
-                bool bad = (endp == val.c_str()) || (parsed < 0) || (parsed > MAX_BODY_BYTES);
+                while (endp && *endp == ' ') endp++;
+                bool bad = (endp == val.c_str()) || (endp && *endp != '\0') || errno == ERANGE ||
+                           (parsed < 0) || (parsed > MAX_BODY_BYTES);
+                // Duplicate Content-Length values must agree, or the request is
+                // ambiguous (request smuggling).
+                if (!bad && has_content_length && parsed != content_length) bad = true;
                 if (bad) {
                     std::string resp =
                         "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n"
@@ -460,6 +488,13 @@ void client_handler(SOCKET client_socket, std::string client_ip) {
                     return;
                 }
                 content_length = (int)parsed;
+                has_content_length = true;
+            }
+            else if (key == "transfer-encoding") {
+                // Chunked request bodies are not decoded; accepting one with
+                // Content-Length semantics would desynchronise keep-alive.
+                std::string lv = lower_copy(val);
+                if (lv.find("identity") == std::string::npos) has_transfer_encoding = true;
             }
             // Remember what the client will accept, for the response side.
             else if (key == "connection") {
@@ -473,6 +508,17 @@ void client_handler(SOCKET client_socket, std::string client_ip) {
         }
     }
     headers_json = "{" + headers_json + "}";
+
+    if (has_transfer_encoding) {
+        std::string resp =
+            "HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n"
+            "Content-Length: 0\r\n\r\n";
+        send(client_socket, resp.c_str(), (int)resp.length(), 0);
+        closesocket(client_socket);
+        g_open_connections--;
+        g_active_handlers--;
+        return;
+    }
 
     // Read remaining body
     if (content_length > (int)body.length()) {
@@ -562,7 +608,7 @@ void client_handler(SOCKET client_socket, std::string client_ip) {
     // Blocks until the EZ handler has run AND answered: the FFI callback
     // marshals onto the interpreter's main thread and waits on a future. That is
     // what makes this loop safe -- once it returns, the response is on the wire.
-    ((EZCallback)g_ez_callback)(req_id, method.c_str(), path.c_str(), query_json.c_str(), headers_json.c_str(), body.c_str(), client_ip.c_str());
+    ((EZCallback)g_ez_callback)(req_id, method.c_str(), full_path.c_str(), query_json.c_str(), headers_json.c_str(), body.c_str(), client_ip.c_str());
 
     // How did the response leave things?
     bool close_now = true;
@@ -585,7 +631,7 @@ void client_handler(SOCKET client_socket, std::string client_ip) {
         close_now = true;
     }
 
-    if (!close_now && g_server_running) {
+    if (!close_now && g_server_running.load()) {
         // Keep-alive: wait for the next request on this same socket, but only
         // briefly -- an idle peer must not hold a thread indefinitely.
         set_socket_timeouts(client_socket, IDLE_TIMEOUT_MS, SEND_TIMEOUT_MS);
@@ -599,10 +645,12 @@ void client_handler(SOCKET client_socket, std::string client_ip) {
 }
 
 void server_loop() {
-    while (g_server_running) {
+    while (g_server_running.load()) {
         sockaddr_in client_addr;
         int client_len = sizeof(client_addr);
-        SOCKET client_socket = accept(g_listen_socket, (sockaddr*)&client_addr, &client_len);
+        SOCKET ls = g_listen_socket.load();
+        if (ls == INVALID_SOCKET) break;
+        SOCKET client_socket = accept(ls, (sockaddr*)&client_addr, &client_len);
         if (client_socket != INVALID_SOCKET) {
             // Bound concurrency. Previously every accepted socket spawned a
             // thread unconditionally, so a connection flood spawned threads
@@ -643,7 +691,7 @@ extern "C" {
     //          2 = this call was the supervisor and all workers have now exited
     //         -1 = failure
     __declspec(dllexport) int http_server_start(int port, void* ez_callback, int workers) {
-        if (g_server_running) return 1;
+        if (g_server_running.load()) return 1;
         g_ez_callback = ez_callback;
 
         WSADATA wsaData;
@@ -653,37 +701,41 @@ extern "C" {
         // listening socket already bound by its parent, handed over as an
         // inherited handle. It must NOT bind again -- it adopts and accepts.
         if (const char* inherited = std::getenv(EZWEB_LISTEN_ENV)) {
-            g_listen_socket = (SOCKET)(uintptr_t)_strtoui64(inherited, nullptr, 10);
-            if (g_listen_socket == INVALID_SOCKET || g_listen_socket == 0) return -1;
-            g_server_running = true;
+            SOCKET ls = (SOCKET)(uintptr_t)_strtoui64(inherited, nullptr, 10);
+            if (ls == INVALID_SOCKET || ls == 0) return -1;
+            g_listen_socket.store(ls);
+            g_server_running.store(true);
             std::thread(server_loop).detach();
             return 1;
         }
 
         if (workers > 1) return supervise_workers(port, workers);
 
-        g_listen_socket = socket(AF_INET, SOCK_STREAM, 0);
-        if (g_listen_socket == INVALID_SOCKET) return -1;
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+        if (ls == INVALID_SOCKET) return -1;
+        g_listen_socket.store(ls);
 
         int opt = 1;
-        setsockopt(g_listen_socket, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
+        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (char*)&opt, sizeof(opt));
 
         sockaddr_in server_addr;
         server_addr.sin_family = AF_INET;
         server_addr.sin_addr.s_addr = INADDR_ANY;
         server_addr.sin_port = htons(port);
 
-        if (bind(g_listen_socket, (sockaddr*)&server_addr, sizeof(server_addr)) == SOCKET_ERROR) {
-            closesocket(g_listen_socket);
+        if (bind(ls, (sockaddr*)&server_addr, sizeof(server_addr)) == SOCKET_ERROR) {
+            closesocket(ls);
+            g_listen_socket.store(INVALID_SOCKET);
             return -1;
         }
 
-        if (listen(g_listen_socket, SOMAXCONN) == SOCKET_ERROR) {
-            closesocket(g_listen_socket);
+        if (listen(ls, SOMAXCONN) == SOCKET_ERROR) {
+            closesocket(ls);
+            g_listen_socket.store(INVALID_SOCKET);
             return -1;
         }
 
-        g_server_running = true;
+        g_server_running.store(true);
         std::thread(server_loop).detach();
         return 1;
     }
@@ -731,11 +783,10 @@ extern "C" {
             std::string headers = resp.substr(0, split + 2); // keep trailing CRLF
             std::string body = resp.substr(split + 4);
 
-            // The response's own Connection header is the source of truth: EZ
-            // decides, we honour it.
-            if (keep_alive && !contains_ci(headers, "connection: close", headers.size())) {
-                close_after = false;
-            }
+            // The request decides whether the socket may be reused; an
+            // explicit Connection: close from EZ also wins. Rewrite the header
+            // so it always matches what client_handler will actually do.
+            headers = normalize_connection_headers(headers, keep_alive, &close_after);
 
             if (accepts_gzip && body.size() >= GZIP_MIN_BYTES && is_compressible(headers)
                 && !contains_ci(headers, "content-encoding:", headers.size())) {
@@ -786,9 +837,8 @@ extern "C" {
         if (client_socket == INVALID_SOCKET) return -1;
 
         bool close_after = true;
-        if (keep_alive && header_str && !contains_ci(std::string(header_str), "connection: close", strlen(header_str))) {
-            close_after = false;
-        }
+        std::string sendHeaders;
+        if (header_str) sendHeaders = normalize_header_block(header_str, keep_alive, &close_after);
 
         FILE* f = nullptr;
         if (file_path) f = fopen(file_path, "rb");
@@ -803,7 +853,7 @@ extern "C" {
         }
 
         // Headers first (caller supplies the full block including the blank line).
-        if (header_str) send_all(client_socket, header_str, strlen(header_str));
+        if (!sendHeaders.empty()) send_all(client_socket, sendHeaders.data(), sendHeaders.size());
 
         // Then the file, streamed so memory use stays flat regardless of size.
         // Deliberately NOT gzipped: this path exists for binary payloads, which
@@ -849,9 +899,8 @@ extern "C" {
         if (client_socket == INVALID_SOCKET) return -1;
 
         bool close_after = true;
-        if (keep_alive && header_str && !contains_ci(std::string(header_str), "connection: close", strlen(header_str))) {
-            close_after = false;
-        }
+        std::string sendHeaders;
+        if (header_str) sendHeaders = normalize_header_block(header_str, keep_alive, &close_after);
 
         FILE* f = nullptr;
         if (file_path) f = fopen(file_path, "rb");
@@ -869,7 +918,7 @@ extern "C" {
             return -1;
         }
 
-        if (header_str) send_all(client_socket, header_str, strlen(header_str));
+        if (!sendHeaders.empty()) send_all(client_socket, sendHeaders.data(), sendHeaders.size());
 
         char buf[64 * 1024];
         long long remaining = (length > 0) ? length : -1;
@@ -910,15 +959,25 @@ extern "C" {
     //   stream_end(id)             -> terminating zero-length chunk
     __declspec(dllexport) int http_server_stream_begin(int client_id, const char* header_str) {
         SOCKET s = INVALID_SOCKET;
+        bool keep_alive = false;
         {
             std::lock_guard<std::mutex> lock(g_sockets_mutex);
             auto it = g_active_sockets.find(client_id);
             if (it == g_active_sockets.end()) return -1;
             s = it->second.sock;
+            keep_alive = it->second.keep_alive;
             it->second.responded = true;
         }
         if (s == INVALID_SOCKET) return -1;
-        if (header_str && !send_all(s, header_str, strlen(header_str))) return -1;
+        bool close_after = true;
+        std::string sendHeaders;
+        if (header_str) sendHeaders = normalize_header_block(header_str, keep_alive, &close_after);
+        {
+            std::lock_guard<std::mutex> lock(g_sockets_mutex);
+            auto it = g_active_sockets.find(client_id);
+            if (it != g_active_sockets.end()) it->second.close_after = close_after;
+        }
+        if (!sendHeaders.empty() && !send_all(s, sendHeaders.data(), sendHeaders.size())) return -1;
         return 1;
     }
 
@@ -943,16 +1002,13 @@ extern "C" {
 
     __declspec(dllexport) int http_server_stream_end(int client_id) {
         SOCKET s = INVALID_SOCKET;
-        bool keep_alive = false;
         {
             std::lock_guard<std::mutex> lock(g_sockets_mutex);
             auto it = g_active_sockets.find(client_id);
             if (it == g_active_sockets.end()) return -1;
             s = it->second.sock;
-            keep_alive = it->second.keep_alive;
-            // Chunked framing tells the client where the body ends, so the
-            // connection can legitimately be reused.
-            it->second.close_after = !keep_alive;
+            // keep close_after as set by http_server_stream_begin (which
+            // normalised Connection against the request's keep-alive).
         }
         if (s == INVALID_SOCKET) return -1;
         if (!send_all(s, "0\r\n\r\n", 5)) return -1;
@@ -1007,12 +1063,12 @@ extern "C" {
     }
 
     __declspec(dllexport) void http_server_stop() {
-        g_server_running = false;
-        if (g_listen_socket != INVALID_SOCKET) {
-            closesocket(g_listen_socket);
-            g_listen_socket = INVALID_SOCKET;
+        g_server_running.store(false);
+        SOCKET ls = g_listen_socket.exchange(INVALID_SOCKET);
+        if (ls != INVALID_SOCKET) {
+            closesocket(ls);
         }
-        while (g_active_handlers > 0) {
+        while (g_active_handlers.load() > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         WSACleanup();

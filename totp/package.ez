@@ -1,6 +1,6 @@
 {
   "name": "totp",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Time-based one-time passwords for EZ (RFC 6238/4226). Two-factor codes, secret generation, base32 and otpauth QR URIs.",
   "author": "Abdullah Masood",
   "main": "main.ez",
@@ -15,6 +15,6 @@
   ],
   "repository": "https://github.com/imabd645/EZ",
   "dependencies": {
-    "crypto": "^1.0.0"
+    "crypto": "^1.0.4"
   }
 }

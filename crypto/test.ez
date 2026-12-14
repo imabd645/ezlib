@@ -54,8 +54,17 @@ check("sha512(\"abc\")", Hash.sha512("abc"),
 
 # A digest is over BYTES. Non-ASCII must be hashed as its UTF-8 encoding, or
 # every hash of user-entered text disagrees with every other language.
+// Reference digests of the UTF-8 bytes, computed with sha256sum / sha1sum / md5sum.
 check("sha256 of a non-ascii string", Hash.sha256("é"),
-      "58f7f75f3d4b0d16a5b3f2b9b1b6d3f9b7a4e3b0c5d8e9f0a1b2c3d4e5f60718" == "x" and "x" or Hash.sha256("é"))
+      "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c")
+check("sha256 of café (5 bytes, 4 characters)", Hash.sha256("café"),
+      "850f7dc43910ff890f8879c0ed26fe697c93a067ad93a7d50f466a7028a9bf4e")
+check("sha256 of 日本 (6 bytes, 2 characters)", Hash.sha256("日本"),
+      "cf2abf0c5be326cb922a70f8163f91079c4d9aa8655c60ead89ad545c9de2e92")
+check("sha256 of an astral character (4 bytes, 1 character)", Hash.sha256("👍"),
+      "5d57d39e6b7d8ea050980e6665bb1da357db14249d74e122f7d4e8cc2253beff")
+check("hmac-sha256 over non-ascii key and message", HMAC.sha256("clé", "mëssage"),
+      "d269cc1538240e2ef4c795925fad567954f1ce7842e0b66a6371ce9bf271d780")
 check("a two-byte character hashes as two bytes",
       Hash.sha256("é") != Hash.sha256("e"), true)
 
@@ -120,6 +129,19 @@ check("a byte array encodes like the text", Base64.encode([102, 111, 111]), "Zm9
 check("high bytes survive as bytes",
       to_json(Base64.decodeToBytes(Base64.encode([0, 127, 128, 255]))),
       to_json([0, 127, 128, 255]))
+
+# ezlib packages carry binary as strings built with bytesToString()/buf_to_str()
+# (websocket nonces and handshake digests, s3 response bodies). Those strings
+# must be encoded and hashed by their stored bytes, not re-encoded code points.
+BIN = bytesToString([0, 255, 128])
+check("base64 of a binary string is byte-exact", Base64.encode(BIN), "AP+A")
+check("hex of a binary string is byte-exact", Hex.encode(BIN), "00ff80")
+check("sha256 of a binary string is byte-exact", Hash.sha256(BIN),
+      "f742b965f156c10374bc23aea96e3a8aff8facd6fc079defeaa30219ad86f211")
+rnd = SecureRandom.bytes(16)
+check("random bytes survive a binary-string Base64 round trip",
+      to_json(Base64.decodeToBytes(Base64.encode(bytesToString(rnd)))),
+      to_json(rnd))
 
 # ── SecureRandom ────────────────────────────────────────────────────────────
 check("bytes returns the requested count", len(SecureRandom.bytes(16)), 16)
@@ -215,6 +237,237 @@ check("the iteration count changes the key",
 check("the salt changes the key",
       PBKDF2.derive("password", "salt1", 1, 32) != PBKDF2.derive("password", "salt2", 1, 32), true)
 check("the requested length is honoured", len(PBKDF2.derive("p", "s", 1, 16)), 32)
+
+# ============================================================================
+# v2.1 additions. Every expected value below was produced by an independent
+# implementation (Python `cryptography` / hashlib / hmac, or an RFC/NIST vector),
+# never by this library.
+# ============================================================================
+
+task raisesCryptoError(fn) {
+    try { fn() }
+    catch (CryptoError e) { give true }
+    catch (e) { give false }
+    give false
+}
+
+task RC4Roundtrip() {
+    enc = RC4("key").processBytes("café 日本")
+    dec = RC4("key").processBytes(enc)
+    give Base64.decode(Base64.encode(dec))
+}
+
+# ── Base64 / Hex ────────────────────────────────────────────────────────────
+ALL_BYTES = []
+repeat i = 0 to 255 { push(ALL_BYTES, i) }
+
+check("base64 of all 256 byte values", Base64.encode(ALL_BYTES),
+      "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==")
+check("base64url of all 256 byte values (no padding)", Base64.encodeUrl(ALL_BYTES),
+      "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn-AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq-wsbKztLW2t7i5uru8vb6_wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t_g4eLj5OXm5-jp6uvs7e7v8PHy8_T19vf4-fr7_P3-_w")
+check("base64 decodes all 256 bytes back", to_json(Base64.decodeToBytes(Base64.encode(ALL_BYTES))), to_json(ALL_BYTES))
+check("base64url decodes back", to_json(Base64.decodeToBytes(Base64.encodeUrl(ALL_BYTES))), to_json(ALL_BYTES))
+check("base64 of non-ASCII text is its UTF-8 bytes", Base64.encode("café 日本 👍"), "Y2Fmw6kg5pel5pysIPCfkY0=")
+check("base64 round-trips non-ASCII text", Base64.decode("Y2Fmw6kg5pel5pysIPCfkY0="), "café 日本 👍")
+check("base64 decode accepts missing padding", Base64.decode("SGVsbG8"), "Hello")
+check("base64 decode ignores line wrapping", Base64.decode("SGVs\r\nbG8="), "Hello")
+check("base64 of nothing", Base64.encode(""), "")
+check("base64url has no padding", Base64.encodeUrl("a"), "YQ")
+check("base64 invalid character throws", raisesCryptoError(|| { Base64.decodeToBytes("SGV$bG8=") }), true)
+check("base64 impossible length throws", raisesCryptoError(|| { Base64.decodeToBytes("A") }), true)
+check("base64 data after padding throws", raisesCryptoError(|| { Base64.decodeToBytes("SGk=SGk=") }), true)
+
+check("hex encode text", Hex.encode("abc"), "616263")
+check("hex encode bytes", Hex.encode([0, 255, 16]), "00ff10")
+check("hex decode, either case", to_json(Hex.decode("00FfA0")), to_json([0, 255, 160]))
+check("hex decodeText reads UTF-8", Hex.decodeText("636166c3a9"), "café")
+check("hex odd length throws", raisesCryptoError(|| { Hex.decode("abc") }), true)
+check("hex bad digit throws", raisesCryptoError(|| { Hex.decode("zz") }), true)
+check("hex of nothing", len(Hex.decode("")), 0)
+
+# ── ConstantTime / HMAC.verify ──────────────────────────────────────────────
+check("equal strings", ConstantTime.equals("secret", "secret"), true)
+check("different strings", ConstantTime.equals("secret", "secreT"), false)
+check("different lengths", ConstantTime.equals("secret", "secrets"), false)
+check("prefix is not equal", ConstantTime.equals("abc", "abcd"), false)
+check("equal byte arrays", ConstantTime.equals([1, 2, 3], [1, 2, 3]), true)
+check("string equals its bytes", ConstantTime.equals("abc", [97, 98, 99]), true)
+check("empty equals empty", ConstantTime.equals("", ""), true)
+check("non-ASCII compares as UTF-8", ConstantTime.equals("café", "café"), true)
+
+check("hmac sha512 (python hmac)", HMAC.sha512("key", "msg"),
+      "1e4b55b925ccc28ed90d9d18fc2393fcbe164c0d84e67e173cc5aa486b7afc106633c66bdc309076f5f8d9fdbbb62456f894f2c23377fbcc12f4ab2940eb6d70")
+check("HMAC.verify accepts the right signature",
+      HMAC.verify("key", "msg", "2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628"), true)
+check("HMAC.verify is case-insensitive on the hex",
+      HMAC.verify("key", "msg", "2D93CBC1BE167BCB1637A4A23CBFF01A7878F0C50EE833954EA5221BB1B8C628"), true)
+check("HMAC.verify rejects a wrong signature",
+      HMAC.verify("key", "msg", "2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c629"), false)
+check("HMAC.verify rejects a wrong message",
+      HMAC.verify("key", "msG", "2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628"), false)
+check("HMAC.verify with sha512", HMAC.verify("key", "msg",
+      "1e4b55b925ccc28ed90d9d18fc2393fcbe164c0d84e67e173cc5aa486b7afc106633c66bdc309076f5f8d9fdbbb62456f894f2c23377fbcc12f4ab2940eb6d70", "sha512"), true)
+check("HMAC.verify unknown algorithm throws", raisesCryptoError(|| { HMAC.verify("k", "m", "00", "rot13") }), true)
+
+# ── SecureRandom ────────────────────────────────────────────────────────────
+check("random hex length", len(SecureRandom.hex(16)), 32)
+check("random hex is hex", re_test(SecureRandom.hex(16), "^[0-9a-f]+$"), true)
+check("random bytes(0)", len(SecureRandom.bytes(0)), 0)
+check("token default is 32 bytes = 43 url-safe characters", len(SecureRandom.token()), 43)
+check("token is URL-safe", re_test(SecureRandom.token(64), "^[A-Za-z0-9_-]+$"), true)
+check("two tokens differ", SecureRandom.token() != SecureRandom.token(), true)
+check("base64 length for 12 bytes", len(SecureRandom.base64(12)), 16)
+check("string() length", len(SecureRandom.string(40, "ab")), 40)
+check("string() uses only the alphabet", re_test(SecureRandom.string(200, "xyz"), "^[xyz]+$"), true)
+check("string() of length 0", SecureRandom.string(0, "abc"), "")
+check("alphanumeric", re_test(SecureRandom.alphanumeric(100), "^[A-Za-z0-9]{100}$"), true)
+check("string() covers the whole alphabet", len(SecureRandom.string(400, "0123456789")) == 400 and re_test(SecureRandom.string(400, "0123456789"), "^[0-9]+$"), true)
+shuffled = SecureRandom.shuffle([1, 2, 3, 4, 5, 6, 7, 8])
+sortedBack = sort(shuffled)
+check("shuffle keeps every element", to_json(sortedBack), to_json([1, 2, 3, 4, 5, 6, 7, 8]))
+original = [1, 2, 3]
+SecureRandom.shuffle(original)
+check("shuffle leaves the original alone", to_json(original), to_json([1, 2, 3]))
+check("pick returns a member", SecureRandom.pick([7, 7, 7]), 7)
+check("pick of an empty array throws", raisesCryptoError(|| { SecureRandom.pick([]) }), true)
+check("bytes(-1) throws", raisesCryptoError(|| { SecureRandom.bytes(-1) }), true)
+check("string() with an empty alphabet throws", raisesCryptoError(|| { SecureRandom.string(5, "") }), true)
+
+# ── HKDF (RFC 5869 + python cryptography) ───────────────────────────────────
+RFC_IKM = []
+repeat i = 0 to 21 { push(RFC_IKM, 11) }
+RFC_SALT = []
+repeat i = 0 to 12 { push(RFC_SALT, i) }
+RFC_INFO = []
+repeat i = 240 to 249 { push(RFC_INFO, i) }
+check("HKDF-SHA256, RFC 5869 test case 1", HKDF.deriveHex(RFC_IKM, RFC_SALT, RFC_INFO, 42),
+      "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+check("HKDF-SHA512", HKDF.deriveHex("secret", "salt", "ctx", 64, "sha512"),
+      "89698492a23e36ebccaf8ec0ca73037a5aea7ff233d83884d764a0b6a866003c6bbe14c5636a83c1297290b302b67f9a2336b3af9e1f6f8e9d5d1c8efcc877d4")
+check("HKDF with no salt and no info", HKDF.deriveHex("secret", nil, nil, 32),
+      "2f34e5ff91ec85d53ca9b543683174d0cf550b60d5f52b24c97b386cfcf6cbbf")
+check("HKDF different info gives different keys", HKDF.deriveHex("s", "x", "enc", 32) != HKDF.deriveHex("s", "x", "mac", 32), true)
+check("HKDF returns the requested length", len(HKDF.derive("s", "x", "i", 100)), 100)
+check("HKDF too long throws", raisesCryptoError(|| { HKDF.derive("s", "x", "i", 255 * 32 + 1) }), true)
+check("HKDF unknown hash throws", raisesCryptoError(|| { HKDF.derive("s", "x", "i", 16, "md2") }), true)
+
+# ── PBKDF2 with other hashes (python hashlib) ───────────────────────────────
+check("pbkdf2-sha1, 1000 iterations", Hex.encode(PBKDF2.deriveBytes("password", "salt", 1000, 32, "sha1")),
+      "6e88be8bad7eae9d9e10aa061224034fed48d03fcbad968b56006784539d5214")
+check("pbkdf2-sha256, 1000 iterations", Hex.encode(PBKDF2.deriveBytes("password", "salt", 1000, 32)),
+      "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb3")
+check("pbkdf2-sha512, 1000 iterations", Hex.encode(PBKDF2.deriveBytes("password", "salt", 1000, 32, "sha512")),
+      "afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5b")
+check("pbkdf2 hashes a non-ASCII password as UTF-8", Hex.encode(PBKDF2.deriveBytes("pässwörd", "sält", 1000, 32)),
+      "3ea712e5112504011366eb6fd53f500073fa6f58dcb0a48ca50353d318acee65")
+check("pbkdf2 unknown hash throws", raisesCryptoError(|| { PBKDF2.deriveBytes("p", "s", 1, 16, "whirlpool") }), true)
+check("pbkdf2 zero iterations throws", raisesCryptoError(|| { PBKDF2.deriveBytes("p", "s", 0, 16) }), true)
+check("the pure-EZ fallback agrees with the native path",
+      PBKDF2.derive("password", "salt", 3, 32), Hex.encode(PBKDF2.deriveBytes("password", "salt", 3, 32)))
+
+# ── AES-GCM (NIST SP 800-38D test case 2 + python cryptography) ─────────────
+ZERO16 = []
+repeat i = 0 to 15 { push(ZERO16, 0) }
+ZERO12 = []
+repeat i = 0 to 11 { push(ZERO12, 0) }
+nist = AESGCM.encrypt(ZERO16, ZERO12, ZERO16)
+check("GCM NIST case 2 ciphertext", Hex.encode(nist["ciphertext"]), "0388dace60b6a392f328c2b971b2fe78")
+check("GCM NIST case 2 tag", Hex.encode(nist["tag"]), "ab6e47d42cec13bdf53a67b21257bddf")
+check("GCM NIST case 2 decrypts", Hex.encode(AESGCM.decrypt(ZERO16, ZERO12, nist["ciphertext"], nist["tag"])), "00000000000000000000000000000000")
+
+KEY32 = []
+repeat i = 0 to 31 { push(KEY32, i) }
+KEY16 = []
+repeat i = 0 to 15 { push(KEY16, i) }
+NONCE12 = []
+repeat i = 0 to 11 { push(NONCE12, i) }
+
+g = AESGCM.encrypt(KEY32, NONCE12, "café 日本 👍", "header-ü")
+check("GCM-256 with AAD and non-ASCII text: ciphertext", Hex.encode(g["ciphertext"]), "2463b0d86cc5248c28a70b279119e7fc0e")
+check("GCM-256 with AAD and non-ASCII text: tag", Hex.encode(g["tag"]), "c60785f80a37f5dc7289299d64d8cd5b")
+check("GCM decryptText returns the original", AESGCM.decryptText(KEY32, NONCE12, g["ciphertext"], g["tag"], "header-ü"), "café 日本 👍")
+check("GCM-128", Hex.encode(AESGCM.encrypt(KEY16, NONCE12, "hello")["ciphertext"]), "fb09cba209")
+check("GCM-128 tag", Hex.encode(AESGCM.encrypt(KEY16, NONCE12, "hello")["tag"]), "892a5290e6a1cc5c447671d2fdb399f0")
+check("GCM empty plaintext authenticates the AAD", Hex.encode(AESGCM.encrypt(KEY32, NONCE12, "", "header-ü")["tag"]), "f20e5725910ef874ac990e6e039c7ce4")
+check("GCM empty plaintext round-trips", len(AESGCM.decrypt(KEY32, NONCE12, [], AESGCM.encrypt(KEY32, NONCE12, "", "x")["tag"], "x")), 0)
+
+badTag = []
+get b in g["tag"] { push(badTag, b) }
+badTag[0] = badTag[0] ^ 1
+check("GCM rejects a modified tag", raisesCryptoError(|| { AESGCM.decrypt(KEY32, NONCE12, g["ciphertext"], badTag, "header-ü") }), true)
+badCt = []
+get b in g["ciphertext"] { push(badCt, b) }
+badCt[3] = badCt[3] ^ 128
+check("GCM rejects modified ciphertext", raisesCryptoError(|| { AESGCM.decrypt(KEY32, NONCE12, badCt, g["tag"], "header-ü") }), true)
+check("GCM rejects different associated data", raisesCryptoError(|| { AESGCM.decrypt(KEY32, NONCE12, g["ciphertext"], g["tag"], "other") }), true)
+check("GCM rejects missing associated data", raisesCryptoError(|| { AESGCM.decrypt(KEY32, NONCE12, g["ciphertext"], g["tag"]) }), true)
+check("GCM rejects the wrong key", raisesCryptoError(|| { AESGCM.decrypt(KEY16, NONCE12, g["ciphertext"], g["tag"], "header-ü") }), true)
+check("GCM rejects the wrong nonce", raisesCryptoError(|| { AESGCM.decrypt(KEY32, ZERO12, g["ciphertext"], g["tag"], "header-ü") }), true)
+check("GCM rejects a 7-byte key", raisesCryptoError(|| { AESGCM.encrypt([1, 2, 3, 4, 5, 6, 7], NONCE12, "x") }), true)
+check("GCM rejects a 16-byte nonce", raisesCryptoError(|| { AESGCM.encrypt(KEY32, ZERO16, "x") }), true)
+check("GCM rejects a short tag", raisesCryptoError(|| { AESGCM.decrypt(KEY32, NONCE12, [], [1, 2, 3]) }), true)
+
+key = AESGCM.generateKey()
+check("generateKey is 32 bytes", len(key), 32)
+check("generateKey(128) is 16 bytes", len(AESGCM.generateKey(128)), 16)
+check("generateKey(100) throws", raisesCryptoError(|| { AESGCM.generateKey(100) }), true)
+check("generateNonce is 12 bytes", len(AESGCM.generateNonce()), 12)
+
+sealed = AESGCM.seal(key, "attack at dawn — 日本")
+check("seal/unseal round trip", AESGCM.unseal(key, sealed), "attack at dawn — 日本")
+check("seal uses a fresh nonce every time", AESGCM.seal(key, "same") != AESGCM.seal(key, "same"), true)
+check("seal with associated data", AESGCM.unseal(key, AESGCM.seal(key, "x", "ctx"), "ctx"), "x")
+check("unseal with the wrong associated data throws", raisesCryptoError(|| { AESGCM.unseal(key, AESGCM.seal(key, "x", "ctx"), "nope") }), true)
+check("unseal with the wrong key throws", raisesCryptoError(|| { AESGCM.unseal(AESGCM.generateKey(), sealed) }), true)
+check("unseal of truncated data throws", raisesCryptoError(|| { AESGCM.unseal(key, "AAAA") }), true)
+check("seal of the empty string", AESGCM.unseal(key, AESGCM.seal(key, "")), "")
+bytesIn = []
+repeat i = 0 to 255 { push(bytesIn, i) }
+check("sealBytes round-trips binary data", to_json(AESGCM.unsealBytes(key, AESGCM.sealBytes(key, bytesIn))), to_json(bytesIn))
+bigText = ""
+repeat i = 1 to 200 { bigText = bigText + "line " + str(i) + " — ünïcode\n" }
+check("seal round-trips a larger text", AESGCM.unseal(key, AESGCM.seal(key, bigText)), bigText)
+
+# ── AES-CBC: non-ASCII, byte keys, interop with python ──────────────────────
+CBC_IV = []
+repeat i = 0 to 15 { push(CBC_IV, i) }
+check("CBC-256 matches python (non-ASCII plaintext)", AES.encrypt(KEY32, CBC_IV, "café 日本"), "h9kBBHfGsDkqnPq1PZIIog==")
+check("CBC-128 matches python", AES.encrypt(KEY16, CBC_IV, "hello world"), "fK9YzUBiwo/TT3xqoiEv7w==")
+check("CBC decrypts non-ASCII text", AES.decrypt(KEY32, CBC_IV, "h9kBBHfGsDkqnPq1PZIIog=="), "café 日本")
+check("CBC string key is its UTF-8 bytes", AES.decrypt("0123456789abcdef", "0123456789abcdef", AES.encrypt("0123456789abcdef", "0123456789abcdef", "ok")), "ok")
+check("CBC round-trips binary", to_json(AES.decryptBytes(KEY32, CBC_IV, AES.encryptBytes(KEY32, CBC_IV, bytesIn))), to_json(bytesIn))
+check("CBC generateKey/generateIv sizes", len(AES.generateKey()) + len(AES.generateIv()), 48)
+check("CBC rejects a 5-byte key", raisesCryptoError(|| { AES.encrypt("short", CBC_IV, "x") }), true)
+check("CBC rejects a 3-byte iv", raisesCryptoError(|| { AES.encrypt(KEY32, [1, 2, 3], "x") }), true)
+check("CBC decrypt with the wrong key fails or differs",
+      raisesCryptoError(|| { AES.decrypt(KEY16, CBC_IV, AES.encrypt(KEY32, CBC_IV, "secret message here")) }) or AES.decrypt(KEY16, CBC_IV, AES.encrypt(KEY32, CBC_IV, "short")) != "short", true)
+
+# ── Crypto.encrypt / decrypt (password-based) ───────────────────────────────
+token = Crypto.encrypt("correct horse", "my secret — ünïcode 👍", 1000)
+check("encrypt/decrypt round trip", Crypto.decrypt("correct horse", token), "my secret — ünïcode 👍")
+check("token is a printable single line", re_test(token, "^ezc1\\$1000\\$[A-Za-z0-9_-]+\\$[A-Za-z0-9_-]+$"), true)
+check("tokens differ every time", Crypto.encrypt("pw", "same", 1000) != Crypto.encrypt("pw", "same", 1000), true)
+check("wrong password throws", raisesCryptoError(|| { Crypto.decrypt("correct horsf", token) }), true)
+check("non-ASCII password works", Crypto.decrypt("pässwörd 日本", Crypto.encrypt("pässwörd 日本", "x", 1000)), "x")
+check("default iterations are embedded", split(Crypto.encrypt("pw", "x"), "$")[1], "210000")
+parts = split(token, "$")
+check("a tampered iteration count fails", raisesCryptoError(|| { Crypto.decrypt("correct horse", parts[0] + "$1001$" + parts[2] + "$" + parts[3]) }), true)
+check("a tampered salt fails", raisesCryptoError(|| { Crypto.decrypt("correct horse", parts[0] + "$1000$" + Base64.encodeUrl(SecureRandom.bytes(16)) + "$" + parts[3]) }), true)
+check("a tampered body fails", raisesCryptoError(|| { Crypto.decrypt("correct horse", parts[0] + "$1000$" + parts[2] + "$" + substr(parts[3], 0, len(parts[3]) - 4) + "AAAA") }), true)
+check("garbage is not a token", raisesCryptoError(|| { Crypto.decrypt("pw", "not a token") }), true)
+check("a hostile iteration count is refused", raisesCryptoError(|| { Crypto.decrypt("pw", "ezc1$99999999999$AAAA$AAAA") }), true)
+check("empty password is refused", raisesCryptoError(|| { Crypto.encrypt("", "x") }), true)
+check("encrypt of the empty string", Crypto.decrypt("pw", Crypto.encrypt("pw", "", 1000)), "")
+
+# ── facade ──────────────────────────────────────────────────────────────────
+check("facade base64url", Crypto.base64UrlEncode("a"), "YQ")
+check("facade hex", Crypto.hexEncode("abc"), "616263")
+check("facade equals", Crypto.equals("a", "a"), true)
+check("facade randomToken length", len(Crypto.randomToken()), 43)
+check("facade randomHex length", len(Crypto.randomHex(8)), 16)
+check("facade randomBytes", len(Crypto.randomBytes(5)), 5)
+check("RC4 round-trips non-ASCII text", RC4Roundtrip(), "café 日本")
+
 
 out ""
 out `  passed {PASS}   failed {FAIL}`

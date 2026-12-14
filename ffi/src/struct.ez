@@ -41,7 +41,9 @@ export task Structure(name, fields) {
 
     get f in fields {
         push(fieldNames, f[0])
-        push(layout,     typeStr(f[1]))
+        t = typeStr(f[1])
+        when t == "string" { t = "ptr" }
+        push(layout, t)
     }
 
     give {
