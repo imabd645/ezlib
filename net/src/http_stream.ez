@@ -5,25 +5,51 @@
 use "net/src/errors.ez"
 
 export task streamFetch(url, options = {}) {
-    opts = options
-    when opts == nil { opts = {} }
+    opts = {}
+    when options != nil {
+        get k in keys(options) {
+            opts[k] = options[k]
+        }
+    }
     opts["meta"] = true
 
     timeoutMs = 0
     when has_key(opts, "timeoutMs") {
         timeoutMs = opts["timeoutMs"]
     }
-
-    fut = fetch(url, opts)
-    res = nil
-    when timeoutMs > 0 {
-        res = await awaitTimeout(fut, timeoutMs)
-    } other {
-        res = await fut
+    # fetch() itself understands a timeout in SECONDS ("timeout"). Mirror
+    # timeoutMs into it when the caller did not set one explicitly, so the
+    # underlying transfer is aborted too instead of only the EZ await timing
+    # out while curl keeps running.
+    when timeoutMs > 0 and not has_key(opts, "timeout") {
+        secs = floor((timeoutMs + 999) / 1000)
+        when secs < 1 { secs = 1 }
+        opts["timeout"] = secs
     }
 
-    when typeOf(res) == "dict" and has_key(res, "error") {
-        throw StreamDownloadError(res["error"], url, 0)
+    res = nil
+    try {
+        fut = fetch(url, opts)
+        when timeoutMs > 0 {
+            res = await awaitTimeout(fut, timeoutMs)
+        } other {
+            res = await fut
+        }
+    } catch (TimeoutError te) {
+        throw StreamDownloadError("Timed out after " + str(timeoutMs) + " ms downloading " + url, url, 0)
+    } catch (e) {
+        throw StreamDownloadError("Download failed for " + url + ": " + str(e), url, 0)
+    }
+
+    t = typeOf(res)
+    when t != "dictionary" and t != "dict" {
+        throw StreamDownloadError("Unexpected response from fetch() for " + url, url, 0)
+    }
+    when has_key(res, "error") {
+        throw StreamDownloadError(str(res["error"]), url, 0)
+    }
+    when has_key(res, "status") and res["status"] >= 400 {
+        throw StreamDownloadError("HTTP " + str(res["status"]) + " downloading " + url, url, res["status"])
     }
     give res
 }
@@ -38,6 +64,10 @@ export task downloadToFile(url, pathOrFile, options = {}) {
     opts["outFile"] = pathOrFile
 
     res = streamFetch(url, opts)
+    resType = typeOf(res)
+    when resType != "dictionary" and resType != "dict" {
+        throw StreamDownloadError("Unexpected response downloading " + url, url, 0)
+    }
     when has_key(res, "status") and res["status"] >= 400 {
         throw StreamDownloadError("HTTP " + str(res["status"]) + " downloading " + url, url, res["status"])
     }

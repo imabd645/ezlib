@@ -4,14 +4,37 @@
 
 use "net/src/errors.ez"
 
-task _awaitOpt(fut, timeoutMs) {
-    give await fut
+task _awaitOpt(fut, timeoutMs, what = "TCP operation") {
+    give _netAwait(fut, timeoutMs, what)
+}
+
+# One accepted connection's handler, run on its own thread by serve().
+# Handler exceptions are reported (or passed to onError) and the socket is
+# closed instead of being silently swallowed.
+task _netServeWorker(handler, onError, conn) {
+    try {
+        handler(conn)
+    } catch (e) {
+        try { conn.close() } catch (ce) { }
+        when typeOf(onError) != "nil" {
+            try {
+                onError(e, conn)
+            } catch (e2) {
+                out "net: onError handler failed: " + str(e2)
+            }
+        } other {
+            out "net: connection handler error: " + str(e)
+        }
+    }
 }
 
 export model TcpConnection {
     init(rawSocket) {
         self._sock = rawSocket
-        self._buf = ""
+        # Buffered bytes not yet consumed by readLine()/readExact(), stored as
+        # an array of integers 0..255. EZ strings are character-addressed, so
+        # a string buffer cannot be sliced/searched by byte offsets safely.
+        self._buf = []
     }
 
     task isOpen() {
@@ -40,64 +63,87 @@ export model TcpConnection {
     }
 
     task read(maxBytes = 0, timeoutMs = 0) {
-        when len(self._buf) > 0 {
-            when maxBytes > 0 and len(self._buf) > maxBytes {
-                chunk = substr(self._buf, 0, maxBytes)
-                self._buf = substr(self._buf, maxBytes, len(self._buf) - maxBytes)
-                give chunk
-            }
-            chunk = self._buf
-            self._buf = ""
-            give chunk
+        buffered = len(self._buf)
+        when buffered > 0 {
+            take = buffered
+            when maxBytes > 0 and take > maxBytes { take = maxBytes }
+            chunkBytes = _netSliceOctets(self._buf, 0, take)
+            self._buf = _netSliceOctets(self._buf, take, buffered - take)
+            give _netOctetsToStr(chunkBytes)
         }
         when not self.isOpen() { give "" }
-        give _awaitOpt(self._sock.read(maxBytes), timeoutMs)
+        give _awaitOpt(self._sock.read(maxBytes), timeoutMs, "TcpConnection.read")
     }
 
     task readBytes(maxBytes = 0, timeoutMs = 0) {
+        buffered = len(self._buf)
+        when buffered > 0 {
+            take = buffered
+            when maxBytes > 0 and take > maxBytes { take = maxBytes }
+            result = _netSliceOctets(self._buf, 0, take)
+            self._buf = _netSliceOctets(self._buf, take, buffered - take)
+            give result
+        }
         when not self.isOpen() { give [] }
-        give _awaitOpt(self._sock.readBytes(maxBytes), timeoutMs)
+        give _awaitOpt(self._sock.readBytes(maxBytes), timeoutMs, "TcpConnection.readBytes")
     }
 
     task readBuffer(maxBytes = 0, timeoutMs = 0) {
+        buffered = len(self._buf)
+        when buffered > 0 {
+            take = buffered
+            when maxBytes > 0 and take > maxBytes { take = maxBytes }
+            chunkBytes = _netSliceOctets(self._buf, 0, take)
+            self._buf = _netSliceOctets(self._buf, take, buffered - take)
+            give buffer(_netOctetsToStr(chunkBytes))
+        }
         when not self.isOpen() { give buffer(0) }
-        give _awaitOpt(self._sock.readBuffer(maxBytes), timeoutMs)
+        give _awaitOpt(self._sock.readBuffer(maxBytes), timeoutMs, "TcpConnection.readBuffer")
     }
 
     task readLine(delimiter = "\n", timeoutMs = 0, maxBytes = 1048576) {
+        needle = _netStrToOctets(delimiter)
+        when len(needle) == 0 {
+            throw NetError("TcpConnection.readLine() delimiter must not be empty")
+        }
+        # Retry the search with the needle only after new bytes arrive; the
+        # offset starts just before the old buffer end so a delimiter split
+        # across two reads is found.
         while true {
-            idx = indexOf(self._buf, delimiter)
+            idx = _netFindOctets(self._buf, needle, 0)
             when idx >= 0 {
-                line = substr(self._buf, 0, idx)
-                restStart = idx + len(delimiter)
-                self._buf = substr(self._buf, restStart, len(self._buf) - restStart)
+                line = _netOctetsToStr(_netSliceOctets(self._buf, 0, idx))
+                restStart = idx + len(needle)
+                self._buf = _netSliceOctets(self._buf, restStart, len(self._buf) - restStart)
                 give line
             }
             when len(self._buf) >= maxBytes {
                 throw NetError("TcpConnection.readLine() exceeded maxBytes=" + str(maxBytes))
             }
-            chunk = _awaitOpt(self._sock.read(), timeoutMs)
-            when chunk == "" {
-                line = self._buf
-                self._buf = ""
+            chunk = _awaitOpt(self._sock.read(), timeoutMs, "TcpConnection.readLine")
+            when _netByteLen(chunk) == 0 {
+                line = _netOctetsToStr(self._buf)
+                self._buf = []
                 give line
             }
-            self._buf = self._buf + chunk
+            get b in _netStrToOctets(chunk) { push(self._buf, b) }
         }
     }
 
     task readExact(n, timeoutMs = 0) {
+        when n <= 0 { give "" }
         while len(self._buf) < n {
-            chunk = _awaitOpt(self._sock.read(), timeoutMs)
-            when chunk == "" {
-                result = self._buf
-                self._buf = ""
+            want = n - len(self._buf)
+            chunk = _awaitOpt(self._sock.read(want), timeoutMs, "TcpConnection.readExact")
+            when _netByteLen(chunk) == 0 {
+                result = _netOctetsToStr(self._buf)
+                self._buf = []
                 give result
             }
-            self._buf = self._buf + chunk
+            get b in _netStrToOctets(chunk) { push(self._buf, b) }
         }
-        result = substr(self._buf, 0, n)
-        self._buf = substr(self._buf, n, len(self._buf) - n)
+        result = _netOctetsToStr(_netSliceOctets(self._buf, 0, n))
+        self._buf = _netSliceOctets(self._buf, n, len(self._buf) - n)
         give result
     }
 
@@ -105,7 +151,7 @@ export model TcpConnection {
         when not self.isOpen() {
             throw ConnectionError("Cannot write to closed TcpConnection")
         }
-        give _awaitOpt(self._sock.write(data), timeoutMs)
+        give _awaitOpt(self._sock.write(data), timeoutMs, "TcpConnection.write")
     }
 
     task writeLine(line, delimiter = "\n", timeoutMs = 0) {
@@ -128,6 +174,7 @@ export model TcpConnection {
         when self._sock != nil {
             self._sock.close()
         }
+        self._buf = []
         give nil
     }
 }
@@ -135,10 +182,16 @@ export model TcpConnection {
 export model TcpClient {
     static task connect(host, port, timeoutMs = 10000) {
         try {
-            raw = _awaitOpt(tcp_connect(host, port, { "timeoutMs": timeoutMs }), timeoutMs)
+            raw = _awaitOpt(tcp_connect(host, port, { "timeoutMs": timeoutMs }), timeoutMs, "TcpClient.connect")
             give TcpConnection(raw)
+        } catch (NetTimeoutError e) {
+            throw NetTimeoutError("Failed to connect to " + host + ":" + str(port) + " — timed out after " + str(timeoutMs) + " ms", timeoutMs)
         } catch (e) {
-            throw ConnectionError("Failed to connect to " + host + ":" + str(port) + " — " + str(e), host, port)
+            msg = str(e)
+            when contains(lower(msg), "timed out") or contains(lower(msg), "timeout") {
+                throw NetTimeoutError("Failed to connect to " + host + ":" + str(port) + " — " + msg, timeoutMs)
+            }
+            throw ConnectionError("Failed to connect to " + host + ":" + str(port) + " — " + msg, host, port)
         }
     }
 }
@@ -150,8 +203,12 @@ export model TcpServer {
     }
 
     static task listen(host = "127.0.0.1", port = 0) {
-        lst = await tcp_listen(host, port)
-        give TcpServer(lst)
+        try {
+            lst = await tcp_listen(host, port)
+            give TcpServer(lst)
+        } catch (e) {
+            throw ConnectionError("Failed to listen on " + host + ":" + str(port) + " — " + str(e), host, port)
+        }
     }
 
     task port() {
@@ -171,21 +228,32 @@ export model TcpServer {
     }
 
     task accept(timeoutMs = 0) {
-        raw = _awaitOpt(self._listener.accept(), timeoutMs)
+        raw = _awaitOpt(self._listener.accept(), timeoutMs, "TcpServer.accept")
         give TcpConnection(raw)
     }
 
-    task serve(handler) {
+    # Accept connections until the server is closed. Each connection's handler
+    # runs concurrently on its own spawned task, so one slow client does not
+    # block every other client. Handler exceptions are reported (or handed to
+    # the optional onError(error, conn) callback) rather than swallowed.
+    # Transient accept failures back off instead of spinning.
+    task serve(handler, onError = nil) {
         self._running = true
+        failures = 0
         while self._running and self.isListening() {
+            conn = nil
             try {
                 conn = self.accept()
-                handler(conn)
+                failures = 0
             } catch (e) {
-                when not self._running or not self.isListening() {
-                    stop
-                }
+                when not self._running or not self.isListening() { escape }
+                failures = failures + 1
+                delay = failures * 25
+                when delay > 1000 { delay = 1000 }
+                wait(delay)
+                skip
             }
+            spawn(_netServeWorker, handler, onError, conn, {"daemon": true})
         }
         give nil
     }

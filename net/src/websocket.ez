@@ -1,5 +1,5 @@
 # ============================================================================
-# net/src/websocket.ez — RFC 6455 WebSocket Client & Server Upgrade Helper
+# net/src/websocket.ez — RFC 6455 WebSocket Client & Server-side Codec
 # ============================================================================
 
 use "net/src/errors.ez"
@@ -54,10 +54,7 @@ export model WsClient {
 
     task recv(timeoutMs = 0) {
         fut = self._ws.recv()
-        when timeoutMs > 0 {
-            give await awaitTimeout(fut, timeoutMs)
-        }
-        give await fut
+        give _netAwait(fut, timeoutMs, "WebSocket recv")
     }
 
     task recvJson(timeoutMs = 0) {
@@ -74,28 +71,351 @@ export model WsClient {
     }
 }
 
-export task upgradeWebSocket(tcpConn) {
-    rawHdrs = tcpConn.readLine("\r\n\r\n")
+# ── Server-side WebSocket connection (frame codec) ──────────────────────────
+#
+# upgradeWebSocket() returns one of these. It speaks RFC 6455 over the
+# TcpConnection: server-to-client frames are unmasked, client-to-server frames
+# must be masked, fragmented data messages are reassembled, pings are answered
+# with pongs, and close frames complete the close handshake.
+
+export model WsServerConnection {
+    init(tcpConn, maxPayloadBytes = 16777216) {
+        self.conn = tcpConn
+        self._closed = false
+        self.maxPayloadBytes = maxPayloadBytes
+        self.closeCode = 0
+        self.closeReason = ""
+    }
+
+    task isOpen() {
+        when self._closed { give false }
+        when self.conn == nil { give false }
+        give self.conn.isOpen()
+    }
+
+    task remoteAddress() {
+        when self.conn == nil { give { "host": "", "port": 0 } }
+        give self.conn.remoteAddress()
+    }
+
+    task localAddress() {
+        when self.conn == nil { give { "host": "", "port": 0 } }
+        give self.conn.localAddress()
+    }
+
+    task setNoDelay(enabled = true) {
+        when self.conn == nil { give false }
+        give self.conn.setNoDelay(enabled)
+    }
+
+    task _ensureOpen(what) {
+        when not self.isOpen() {
+            throw WebSocketError("Cannot " + what + " on closed WebSocket", 1006)
+        }
+    }
+
+    task _sendFrame(opcode, payload, timeoutMs = 0) {
+        self._ensureOpen("send frame")
+        frame = _wsBuildServerFrame(opcode, payload)
+        give self.conn.write(frame, timeoutMs)
+    }
+
+    task sendText(text, timeoutMs = 0) {
+        self._ensureOpen("sendText")
+        give self._sendFrame(1, _netStrToOctets(str(text)), timeoutMs)
+    }
+
+    task sendJson(obj, timeoutMs = 0) {
+        give self.sendText(to_json(obj), timeoutMs)
+    }
+
+    task sendBytes(byteArr, timeoutMs = 0) {
+        self._ensureOpen("sendBytes")
+        payload = []
+        t = typeOf(byteArr)
+        when t == "array" {
+            get b in byteArr { push(payload, floor(b) & 255) }
+        } other when t == "buffer" {
+            # Convert via buffer address is not needed for common use; accept
+            # string form below as well.
+            throw WebSocketError("sendBytes() expects an array of bytes or a string", 1002)
+        } other when t == "string" {
+            payload = _netStrToOctets(byteArr)
+        } other {
+            throw WebSocketError("sendBytes() expects an array of bytes or a string", 1002)
+        }
+        give self._sendFrame(2, payload, timeoutMs)
+    }
+
+    task ping(data = "", timeoutMs = 0) {
+        self._ensureOpen("ping")
+        payload = []
+        when typeOf(data) == "string" { payload = _netStrToOctets(data) }
+        other when typeOf(data) == "array" {
+            get b in data { push(payload, floor(b) & 255) }
+        } other {
+            payload = _netStrToOctets(str(data))
+        }
+        when len(payload) > 125 {
+            throw WebSocketError("WebSocket ping payload exceeds 125 bytes", 1002)
+        }
+        give self._sendFrame(9, payload, timeoutMs)
+    }
+
+    task _readMaskedFrame(timeoutMs = 0) {
+        h2raw = self.conn.readExact(2, timeoutMs)
+        h2 = _netStrToOctets(h2raw)
+        when len(h2) == 0 { give nil }
+        when len(h2) < 2 {
+            throw WebSocketError("WebSocket connection closed mid-header", 1006)
+        }
+        b0 = h2[0]
+        b1 = h2[1]
+        fin = (b0 & 128) != 0
+        rsv = b0 & 112
+        when rsv != 0 {
+            throw WebSocketError("WebSocket frame has unsupported RSV bits", 1002)
+        }
+        opcode = b0 & 15
+        masked = (b1 & 128) != 0
+        when not masked {
+            throw WebSocketError("Client WebSocket frame must be masked", 1002)
+        }
+        length = b1 & 127
+        when length == 126 {
+            ext = _wsReadBytesExact(self.conn, 2, timeoutMs, "extended length")
+            length = ext[0] * 256 + ext[1]
+        } other when length == 127 {
+            ext = _wsReadBytesExact(self.conn, 8, timeoutMs, "extended length")
+            length = 0
+            get b in ext { length = length * 256 + b }
+        }
+        when opcode >= 8 {
+            when not fin or length > 125 {
+                throw WebSocketError("Invalid WebSocket control frame", 1002)
+            }
+        }
+        when length > self.maxPayloadBytes {
+            throw WebSocketError("WebSocket frame exceeds maxPayloadBytes", 1009)
+        }
+        mask = _wsReadBytesExact(self.conn, 4, timeoutMs, "mask key")
+        payload = []
+        when length > 0 {
+            raw = _wsReadBytesExact(self.conn, length, timeoutMs, "payload")
+            i = 0
+            while i < length {
+                push(payload, raw[i] ^ mask[i % 4])
+                i = i + 1
+            }
+        }
+        give { "fin": fin, "opcode": opcode, "payload": payload }
+    }
+
+    task _recordClose(payload) {
+        when len(payload) >= 2 {
+            self.closeCode = payload[0] * 256 + payload[1]
+            when len(payload) > 2 {
+                self.closeReason = _netOctetsToStr(_netSliceOctets(payload, 2, len(payload) - 2))
+            }
+        } other {
+            self.closeCode = 1005
+        }
+    }
+
+    task recv(timeoutMs = 0) {
+        when not self.isOpen() { give nil }
+        msgOpcode = -1
+        parts = []
+        while true {
+            frame = self._readMaskedFrame(timeoutMs)
+            when frame == nil { give nil }
+            op = frame["opcode"]
+            payload = frame["payload"]
+
+            when op == 8 {
+                self._recordClose(payload)
+                try { self.conn.write(_wsBuildServerFrame(8, payload), timeoutMs) } catch (e) { }
+                self._closed = true
+                try { self.conn.close() } catch (e2) { }
+                give nil
+            }
+            other when op == 9 {
+                # Answer ping automatically with the same payload.
+                try { self.conn.write(_wsBuildServerFrame(10, payload), timeoutMs) } catch (e) { }
+                skip
+            }
+            other when op == 10 {
+                skip
+            }
+            other when op == 0 {
+                when msgOpcode == -1 {
+                    throw WebSocketError("Unexpected WebSocket continuation frame", 1002)
+                }
+                get b in payload { push(parts, b) }
+                when frame["fin"] {
+                    data = _netOctetsToStr(parts)
+                    msgType = "binary"
+                    when msgOpcode == 1 { msgType = "text" }
+                    give { "type": msgType, "data": data, "buffer": buffer(data) }
+                }
+            }
+            other when op == 1 or op == 2 {
+                when msgOpcode != -1 {
+                    throw WebSocketError("New WebSocket data frame during fragmented message", 1002)
+                }
+                msgOpcode = op
+                parts = []
+                get b in payload { push(parts, b) }
+                when frame["fin"] {
+                    data = _netOctetsToStr(parts)
+                    msgType = "binary"
+                    when msgOpcode == 1 { msgType = "text" }
+                    give { "type": msgType, "data": data, "buffer": buffer(data) }
+                }
+            }
+            other {
+                throw WebSocketError("Unsupported WebSocket opcode " + str(op), 1002)
+            }
+        }
+    }
+
+    task recvJson(timeoutMs = 0) {
+        msg = self.recv(timeoutMs)
+        when msg == nil { give nil }
+        give parse_json(msg["data"])
+    }
+
+    task close(code = 1000, reason = "", timeoutMs = 0) {
+        when self.conn != nil and not self._closed {
+            self._closed = true
+            try {
+                payload = _wsClosePayload(code, str(reason))
+                self.conn.write(_wsBuildServerFrame(8, payload), timeoutMs)
+            } catch (e) { }
+            try { self.conn.close() } catch (e2) { }
+        }
+        give nil
+    }
+}
+
+# ── Frame helpers ───────────────────────────────────────────────────────────
+
+task _wsReadBytesExact(conn, n, timeoutMs, what) {
+    raw = conn.readExact(n, timeoutMs)
+    octets = _netStrToOctets(raw)
+    when len(octets) < n {
+        throw WebSocketError("WebSocket connection closed while reading " + what, 1006)
+    }
+    give octets
+}
+
+task _wsBuildServerFrame(opcode, payload) {
+    frame = [128 | opcode]
+    n = len(payload)
+    when n < 126 {
+        push(frame, n)
+    } other when n <= 65535 {
+        push(frame, 126)
+        push(frame, floor(n / 256) % 256)
+        push(frame, n % 256)
+    } other {
+        push(frame, 127)
+        ext = [0, 0, 0, 0, 0, 0, 0, 0]
+        tmp = n
+        idx = 7
+        while tmp > 0 and idx >= 0 {
+            ext[idx] = tmp % 256
+            tmp = floor(tmp / 256)
+            idx = idx - 1
+        }
+        get b in ext { push(frame, b) }
+    }
+    get b in payload { push(frame, floor(b) & 255) }
+    give frame
+}
+
+task _wsClosePayload(code, reason) {
+    c = floor(code)
+    payload = [floor(c / 256) % 256, c % 256]
+    get b in _netStrToOctets(str(reason)) { push(payload, b) }
+    give payload
+}
+
+task _wsRejectUpgrade(conn, status, phrase, extraHeaders = "") {
+    resp = "HTTP/1.1 " + str(status) + " " + phrase + "\r\nConnection: close\r\nContent-Length: 0\r\n"
+    when extraHeaders != "" { resp = resp + extraHeaders }
+    resp = resp + "\r\n"
+    try { await conn.write(resp) } catch (e) { }
+    try { conn.close() } catch (e2) { }
+    give nil
+}
+
+# Complete the RFC 6455 server handshake on an accepted TcpConnection. Returns
+# a WsServerConnection with a send/recv frame codec. Invalid upgrade requests
+# receive a 400 (or 426 for a wrong version) and raise WebSocketError.
+export task upgradeWebSocket(tcpConn, timeoutMs = 0) {
+    rawHdrs = tcpConn.readLine("\r\n\r\n", timeoutMs, 65536)
+    when rawHdrs == "" {
+        throw WebSocketError("Empty HTTP upgrade request", 1002)
+    }
     lines = split(rawHdrs, "\r\n")
-    secKey = ""
-    get line in lines {
+    requestLine = split(lines[0], " ")
+    when len(requestLine) < 3 or requestLine[0] != "GET" or requestLine[2] != "HTTP/1.1" {
+        _wsRejectUpgrade(tcpConn, 400, "Bad Request")
+        throw WebSocketError("Invalid WebSocket upgrade request line", 1002)
+    }
+
+    headers = {}
+    li = 1
+    while li < len(lines) {
+        line = lines[li]
         colon = indexOf(line, ":")
         when colon > 0 {
             k = lower(trim(substr(line, 0, colon)))
             v = trim(substr(line, colon + 1, len(line) - colon - 1))
-            when k == "sec-websocket-key" {
-                secKey = v
+            when has_key(headers, k) {
+                headers[k] = str(headers[k]) + ", " + v
+            } other {
+                headers[k] = v
             }
         }
+        li = li + 1
     }
+
+    upgradeV = ""
+    when has_key(headers, "upgrade") { upgradeV = lower(str(headers["upgrade"])) }
+    when indexOf(upgradeV, "websocket") == -1 {
+        _wsRejectUpgrade(tcpConn, 400, "Bad Request")
+        throw WebSocketError("Missing or invalid Upgrade: websocket header", 1002)
+    }
+    connV = ""
+    when has_key(headers, "connection") { connV = lower(str(headers["connection"])) }
+    when indexOf(connV, "upgrade") == -1 {
+        _wsRejectUpgrade(tcpConn, 400, "Bad Request")
+        throw WebSocketError("Missing or invalid Connection: Upgrade header", 1002)
+    }
+    secKey = ""
+    when has_key(headers, "sec-websocket-key") { secKey = trim(str(headers["sec-websocket-key"])) }
     when secKey == "" {
+        _wsRejectUpgrade(tcpConn, 400, "Bad Request")
         throw WebSocketError("Missing Sec-WebSocket-Key in HTTP upgrade request", 1002)
     }
+    version = ""
+    when has_key(headers, "sec-websocket-version") { version = trim(str(headers["sec-websocket-version"])) }
+    when version == "" {
+        _wsRejectUpgrade(tcpConn, 400, "Bad Request")
+        throw WebSocketError("Missing Sec-WebSocket-Version in HTTP upgrade request", 1002)
+    }
+    when version != "13" {
+        _wsRejectUpgrade(tcpConn, 426, "Upgrade Required", "Sec-WebSocket-Version: 13\r\n")
+        throw WebSocketError("Unsupported WebSocket version '" + version + "' (only 13 is supported)", 1002)
+    }
+
     accept = ws_accept_key(secKey)
     resp = "HTTP/1.1 101 Switching Protocols\r\n"
     resp = resp + "Upgrade: websocket\r\n"
     resp = resp + "Connection: Upgrade\r\n"
     resp = resp + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-    tcpConn.write(resp)
-    give tcpConn
+    await tcpConn.write(resp)
+    give WsServerConnection(tcpConn)
 }

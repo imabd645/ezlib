@@ -1,0 +1,317 @@
+# ============================================================================
+# net — regression tests
+#
+#   ez test_net.ez
+#
+# Everything runs on 127.0.0.1 with bounded timeouts so the suite cannot hang.
+# ============================================================================
+
+use "net"
+
+passes = 0
+fails = 0
+
+task check(name, actual, expected) {
+    when str(actual) == str(expected) {
+        passes = passes + 1
+        out "  [PASS] " + name
+    } other {
+        fails = fails + 1
+        out "  [FAIL] " + name + "  expected [" + str(expected) + "] got [" + str(actual) + "]"
+    }
+}
+
+task byteLen(s) {
+    give buf_size(buffer(str(s)))
+}
+
+task rawBytes(s) {
+    body = str(s)
+    n = byteLen(body)
+    result = []
+    when n == 0 { give result }
+    ptr = FFI.Memory.alloc(n + 1)
+    FFI.Memory.writeString(ptr, 0, body)
+    i = 0
+    while i < n {
+        push(result, FFI.Memory.readByte(ptr, i) & 255)
+        i = i + 1
+    }
+    FFI.Memory.free(ptr)
+    give result
+}
+
+out "=== net tests ==="
+
+# ── TCP byte-exact reads ────────────────────────────────────────────────────
+out ""
+out "-- TCP byte-exact reads --"
+
+srv = await TcpServer.listen("127.0.0.1", 0)
+af = srv.acceptFuture()
+cli = await TcpClient.connect("127.0.0.1", srv.port())
+peer = TcpConnection(await af)
+
+check("server reports an ephemeral port", srv.port() > 0, true)
+
+await cli.write("café 日本\nNEXT")
+line = await peer.readLine()
+check("readLine returns non-ASCII text", line, "café 日本")
+check("readLine keeps exact UTF-8 bytes", byteLen(line), 12)
+check("read continues from buffered bytes", await peer.read(4), "NEXT")
+
+# Read exactly n BYTES: "é!" is 3 bytes, not 2 characters.
+await cli.write("é!")
+ex = await peer.readExact(3)
+check("readExact counts bytes, not characters", byteLen(ex), 3)
+check("readExact returns the exact text", ex, "é!")
+
+# Binary with an embedded NUL survives readExact/readBytes.
+await cli.write([0, 1, 255, 128])
+raw = await peer.readExact(4)
+check("readExact preserves NUL and high bytes", byteLen(raw), 4)
+check("readExact returns [0,1,255,128]",
+      to_json(rawBytes(raw)), to_json([0, 1, 255, 128]))
+
+# Mixing readLine and readBytes/readBuffer must not drop buffered bytes.
+await cli.write("0123456789\nXYZ")
+check("readLine before readBytes", await peer.readLine(), "0123456789")
+rb = await peer.readBytes(3)
+check("readBytes drains the internal buffer", to_json(rb), to_json([88, 89, 90]))
+
+await cli.write("line\nBUF")
+check("readLine before readBuffer", await peer.readLine(), "line")
+b = await peer.readBuffer(3)
+check("readBuffer drains the internal buffer", buf_size(b), 3)
+check("readBuffer content preserved", buf_to_str(b), "BUF")
+
+# Empty delimiter is rejected rather than looping forever.
+emptyDelim = false
+try { await peer.readLine("") } catch (NetError e) { emptyDelim = true }
+check("readLine rejects an empty delimiter", emptyDelim, true)
+
+# Closed socket write raises ConnectionError (a typed exception).
+peer.close()
+cli.close()
+closedErr = false
+try { await cli.write("x") } catch (ConnectionError e) { closedErr = true }
+check("write on a closed connection throws ConnectionError", closedErr, true)
+srv.close()
+
+# ── Timeouts ────────────────────────────────────────────────────────────────
+out ""
+out "-- timeouts --"
+
+tsrv = await TcpServer.listen("127.0.0.1", 0)
+start = clock()
+acceptTimedOut = false
+try {
+    await tsrv.accept(100)
+} catch (NetTimeoutError e) {
+    acceptTimedOut = e.timeoutMs == 100
+}
+elapsed = clock() - start
+check("accept() times out with NetTimeoutError", acceptTimedOut, true)
+check("accept timeout is prompt", elapsed < 1500, true)
+tsrv.close()
+
+tsrv = await TcpServer.listen("127.0.0.1", 0)
+t_af = tsrv.acceptFuture()
+t_cli = await TcpClient.connect("127.0.0.1", tsrv.port())
+t_peer = TcpConnection(await t_af)
+
+readTimedOut = false
+start = clock()
+try { await t_peer.readLine("\n", 120) } catch (NetTimeoutError e) { readTimedOut = e.timeoutMs == 120 }
+check("readLine honours timeoutMs", readTimedOut, true)
+check("readLine timeout is prompt", clock() - start < 1500, true)
+t_cli.close(); t_peer.close()
+
+# readExact timeout on a fresh connection (a timed-out native waiter is
+# abandoned by the old socket, so do not reuse it).
+e_af = tsrv.acceptFuture()
+e_cli = await TcpClient.connect("127.0.0.1", tsrv.port())
+e_peer = TcpConnection(await e_af)
+exactTimedOut = false
+try { await e_peer.readExact(5, 120) } catch (NetTimeoutError e) { exactTimedOut = true }
+check("readExact honours timeoutMs", exactTimedOut, true)
+e_cli.close(); e_peer.close()
+tsrv.close()
+
+# ── UDP ─────────────────────────────────────────────────────────────────────
+out ""
+out "-- UDP --"
+
+u1 = await UdpEndpoint.bind("127.0.0.1", 0)
+u2 = await UdpEndpoint.bind("127.0.0.1", 0)
+await u2.send("127.0.0.1", u1.port(), "ping")
+pkt = await u1.recv(1000)
+check("UDP send/recv", pkt["data"], "ping")
+udpTimedOut = false
+try { await u2.recv(120) } catch (NetTimeoutError e) { udpTimedOut = true }
+check("UDP recv honours timeoutMs", udpTimedOut, true)
+u1.close(); u2.close()
+
+# ── serve(): concurrency, error reporting, shutdown ─────────────────────────
+out ""
+out "-- TcpServer.serve --"
+
+ssrv = await TcpServer.listen("127.0.0.1", 0)
+sp = ssrv.port()
+serveErrors = []
+serveDone = []
+serveHandler = |conn| {
+    l = await conn.readLine()
+    when l == "boom" { throw "handler blew up" }
+    wait(150)
+    await conn.writeLine("ok:" + l)
+    conn.close()
+}
+serveFut = spawn(|| {
+    ssrv.serve(serveHandler, |e, conn| { push(serveErrors, str(e)) })
+    push(serveDone, true)
+}, {"daemon": true})
+wait(100)
+
+s1 = await TcpClient.connect("127.0.0.1", sp)
+s2 = await TcpClient.connect("127.0.0.1", sp)
+t0 = clock()
+await s1.writeLine("one")
+await s2.writeLine("two")
+r1 = await s1.readLine()
+r2 = await s2.readLine()
+serveElapsed = clock() - t0
+check("serve echoes client 1", r1, "ok:one")
+check("serve echoes client 2", r2, "ok:two")
+check("serve handles connections concurrently", serveElapsed < 290, true)
+s1.close(); s2.close()
+
+# Handler exception surfaces through onError and does not kill the server.
+s3 = await TcpClient.connect("127.0.0.1", sp)
+await s3.writeLine("boom")
+wait(150)
+check("handler exception reaches onError", to_json(serveErrors), to_json(["handler blew up"]))
+s4 = await TcpClient.connect("127.0.0.1", sp)
+await s4.writeLine("after")
+check("server survives a handler exception", await s4.readLine(), "ok:after")
+s3.close(); s4.close()
+
+ssrv.close()
+wait(200)
+check("serve exits its loop when the server closes", to_json(serveDone), to_json([true]))
+
+# ── WebSocket server handshake + frame codec ────────────────────────────────
+out ""
+out "-- WebSocket server --"
+
+wsSrv = await TcpServer.listen("127.0.0.1", 0)
+wp = wsSrv.port()
+spawn(|| {
+    wsSrv.serve(|conn| {
+        ws = await upgradeWebSocket(conn, 2000)
+        msg = await ws.recv(2000)
+        when msg != nil and msg["type"] == "text" {
+            await ws.sendText("echo:" + msg["data"])
+        } other when msg != nil {
+            await ws.sendBytes(msg["data"])
+        }
+        ws.close()
+    }, |e, c| { })
+}, {"daemon": true})
+wait(100)
+
+wcli = await WsClient.connect("ws://127.0.0.1:" + str(wp))
+await wcli.sendText("café 日本")
+wr = await wcli.recv(2000)
+check("WebSocket server echoes text", wr["type"], "text")
+check("WebSocket server echoes UTF-8", wr["data"], "echo:café 日本")
+wcli.close()
+
+wcli2 = await WsClient.connect("ws://127.0.0.1:" + str(wp))
+await wcli2.sendBytes([0, 1, 255, 128])
+wr2 = await wcli2.recv(2000)
+check("WebSocket server echoes binary type", wr2["type"], "binary")
+check("WebSocket server preserves binary bytes", byteLen(wr2["data"]), 4)
+wcli2.close()
+
+# Bad handshake gets 400 and raises WebSocketError; wrong version gets 426.
+async_bad = await TcpServer.listen("127.0.0.1", 0)
+bad_af = async_bad.acceptFuture()
+bad_cli = await TcpClient.connect("127.0.0.1", async_bad.port())
+bad_peer = TcpConnection(await bad_af)
+await bad_cli.write("POST / HTTP/1.1\r\nHost: x\r\n\r\n")
+badThrew = false
+try { await upgradeWebSocket(bad_peer, 1000) } catch (WebSocketError e) { badThrew = true }
+check("bad upgrade throws WebSocketError", badThrew, true)
+check("bad upgrade sends 400", await bad_cli.readLine("\r\n", 1000), "HTTP/1.1 400 Bad Request")
+bad_cli.close(); bad_peer.close(); async_bad.close()
+
+verSrv = await TcpServer.listen("127.0.0.1", 0)
+ver_af = verSrv.acceptFuture()
+ver_cli = await TcpClient.connect("127.0.0.1", verSrv.port())
+ver_peer = TcpConnection(await ver_af)
+await ver_cli.write("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n")
+verThrew = false
+try { await upgradeWebSocket(ver_peer, 1000) } catch (WebSocketError e) { verThrew = true }
+check("wrong WS version throws", verThrew, true)
+check("wrong WS version sends 426", await ver_cli.readLine("\r\n", 1000), "HTTP/1.1 426 Upgrade Required")
+ver_cli.close(); ver_peer.close(); verSrv.close()
+
+wsSrv.close()
+wait(100)
+
+# ── Streaming HTTP downloads ────────────────────────────────────────────────
+out ""
+out "-- streaming downloads --"
+
+dlSrv = await TcpServer.listen("127.0.0.1", 0)
+dp = dlSrv.port()
+spawn(|| {
+    dlSrv.serve(|conn| {
+        req = await conn.readLine("\r\n\r\n", 2000)
+        when indexOf(req, "/missing") != -1 {
+            await conn.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } other {
+            await conn.write("HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world")
+        }
+        conn.close()
+    }, |e, c| { })
+}, {"daemon": true})
+wait(100)
+
+dl404 = false
+dl404Status = 0
+try {
+    await downloadToFile("http://127.0.0.1:" + str(dp) + "/missing", "net_dl_tmp.bin")
+} catch (StreamDownloadError e) {
+    dl404 = true
+    dl404Status = e.status
+}
+check("downloadToFile throws on HTTP 404", dl404, true)
+check("StreamDownloadError carries the status", dl404Status, 404)
+
+dlRes = await downloadToFile("http://127.0.0.1:" + str(dp) + "/ok", "net_dl_tmp.bin")
+check("downloadToFile returns status 200", dlRes["status"], 200)
+check("downloadToFile reports bytesWritten", dlRes["bytesWritten"], 11)
+check("downloaded content matches", readFile("net_dl_tmp.bin"), "hello world")
+try { File.remove("net_dl_tmp.bin") } catch (e) { }
+
+# Transport failure must be a StreamDownloadError, not a returned error dict.
+closedSrv = await TcpServer.listen("127.0.0.1", 0)
+closedPort = closedSrv.port()
+closedSrv.close()
+transportErr = false
+try {
+    await streamFetch("http://127.0.0.1:" + str(closedPort) + "/x", {"timeoutMs": 1500})
+} catch (StreamDownloadError e) {
+    transportErr = true
+}
+check("streamFetch throws StreamDownloadError on transport error", transportErr, true)
+dlSrv.close()
+wait(100)
+
+out ""
+out "========================================"
+out " passed: " + str(passes) + "   failed: " + str(fails)
+out "========================================"
+when fails > 0 { exit(1) }

@@ -38,10 +38,7 @@ export model UdpEndpoint {
             throw ConnectionError("Cannot recv on closed UdpEndpoint")
         }
         fut = self._sock.recv()
-        when timeoutMs > 0 {
-            give await awaitTimeout(fut, timeoutMs)
-        }
-        give await fut
+        give _netAwait(fut, timeoutMs, "UdpEndpoint.recv")
     }
 
     task recvJson(timeoutMs = 0) {

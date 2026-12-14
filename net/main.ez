@@ -36,6 +36,7 @@ export TcpClient
 export TcpServer
 export UdpEndpoint
 export WsClient
+export WsServerConnection
 export upgradeWebSocket
 export streamFetch
 export downloadToFile

@@ -4,7 +4,7 @@ The `net` package provides production-grade, non-blocking networking for the EZ 
 
 - **TCP Clients & Servers** (`TcpClient`, `TcpServer`, `TcpConnection`) with buffered line/exact reads, JSON framing, timeouts, and `TCP_NODELAY`.
 - **UDP Endpoints** (`UdpEndpoint`) with datagram send/receive, raw byte arrays, and JSON helpers.
-- **RFC 6455 WebSockets** (`WsClient`) supporting both `ws://` and TLS `wss://`, text/binary frames, pings, and server-side HTTP upgrade (`upgradeWebSocket`).
+- **RFC 6455 WebSockets** (`WsClient`) supporting both `ws://` and TLS `wss://`, text/binary frames, pings, plus server-side `upgradeWebSocket()` returning a full `WsServerConnection` frame codec (masked client frames, fragmentation reassembly, ping/pong, close handshake).
 - **Streaming HTTP Downloads** (`downloadToFile`, `streamFetch`) that stream large responses directly to a file path or `File(path, "wb", true)` with live `onProgress` callbacks.
 - **Typed Error Hierarchy** (`NetError`, `ConnectionError`, `NetTimeoutError`, `WebSocketError`, `StreamDownloadError`).
 
@@ -86,10 +86,24 @@ conn.close()
 ```
 
 `TcpConnection` also provides:
-- `readLine(delimiter = "\n", timeoutMs = 0, maxBytes = 1048576)`
-- `readExact(n, timeoutMs = 0)`
+- `readLine(delimiter = "\n", timeoutMs = 0, maxBytes = 1048576)` — delimiter and `maxBytes` are measured in BYTES
+- `readExact(n, timeoutMs = 0)` — reads exactly `n` BYTES (or until EOF)
 - `readBytes(maxBytes = 0, timeoutMs = 0)` (returns an `Array` of `0..255` byte integers)
+- `readBuffer(maxBytes = 0, timeoutMs = 0)` (returns a `Buffer`)
 - `sendJson(obj, timeoutMs = 0)` / `recvJson(timeoutMs = 0)` (newline-delimited JSON)
+
+All read methods share the same internal byte buffer: calling `readBytes`,
+`readBuffer`, or `read` after `readLine`/`readExact` returns the buffered bytes
+first instead of losing them. A non-zero `timeoutMs` on `read`, `readBytes`,
+`readBuffer`, `readLine`, `readExact`, or `write` raises `NetTimeoutError`.
+
+### `TcpServer.serve(handler, onError = nil)`
+
+Accepts connections until `close()` is called. Each connection's `handler(conn)`
+runs concurrently on its own spawned task (so a slow client does not block other
+clients). If a handler throws, the connection is closed and the error is passed to
+`onError(error, conn)` when given, otherwise printed to stdout. Transient accept
+failures back off (25 ms up to 1 s) instead of spinning.
 
 ---
 
@@ -143,14 +157,30 @@ Optional `options` dictionary in `WsClient.connect(url, options)`:
 - `"headers"`: dictionary of extra HTTP upgrade headers (e.g. `{ "Authorization": "Bearer ..." }`)
 - `"insecure"`: boolean (`true` to skip TLS certificate verification for local self-signed `wss://` testing)
 
-### Server-Side Upgrade (`upgradeWebSocket`)
+### Server-Side Upgrade (`upgradeWebSocket`) and `WsServerConnection`
 
-When accepting raw TCP connections on a `TcpServer`, you can perform the RFC 6455 handshake with `upgradeWebSocket(tcpConn)`:
+When accepting raw TCP connections on a `TcpServer`, perform the RFC 6455
+handshake with `upgradeWebSocket(tcpConn, timeoutMs = 0)`. It validates the
+request line, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Key`
+and `Sec-WebSocket-Version: 13`; invalid requests get an HTTP `400` (or `426`
+with `Sec-WebSocket-Version: 13` for a wrong version) and raise
+`WebSocketError`. On success it returns a `WsServerConnection`:
 
 ```ez
-conn = await srv.accept()
-wsConn = await upgradeWebSocket(conn)
+srv.serve(|conn| {
+    ws = await upgradeWebSocket(conn)
+    msg = await ws.recv(5000)          # { type: "text"|"binary", data, buffer } or nil
+    await ws.sendText("echo: " + msg["data"])
+    ws.close(1000, "done")
+})
 ```
+
+`WsServerConnection` methods:
+- `recv(timeoutMs = 0)` — next complete message `{ "type", "data", "buffer" }`, or `nil` on close; reassembles fragmented messages, answers pings with pongs automatically, and completes the close handshake
+- `recvJson(timeoutMs = 0)` — parses the next message as JSON
+- `sendText(text, timeoutMs = 0)`, `sendJson(obj, timeoutMs = 0)`, `sendBytes(byteArray, timeoutMs = 0)`, `ping(data = "", timeoutMs = 0)`, `close(code = 1000, reason = "", timeoutMs = 0)`
+- `isOpen()`, `remoteAddress()`, `localAddress()`, `setNoDelay(enabled = true)`, and the underlying `conn` property
+- `maxPayloadBytes` defaults to 16 MB; larger frames raise `WebSocketError` code 1009; unmasked client frames or bad RSV bits raise code 1002.
 
 ---
 
@@ -187,17 +217,23 @@ Result dictionary:
 - `file`: destination file path
 - `headers`: response headers dictionary
 
+Both `streamFetch` and `downloadToFile` throw `StreamDownloadError` for a
+transport failure, a timeout (`options["timeoutMs"]`, also mirrored into
+`fetch()`'s `timeout` seconds), or an HTTP status `>= 400`; they never return
+the error dictionary as if it were a successful download. `options` is copied
+rather than mutated.
+
 ---
 
 ## 5. Error Handling
 
 | Error Model | Fields | When Raised |
 | :--- | :--- | :--- |
-| `NetError` | `message`, `kind` | Base networking error (e.g., line buffer limit exceeded) |
+| `NetError` | `message`, `kind` | Base typed exception (extends `Exception`) |
 | `ConnectionError` | `message`, `host`, `port` | TCP/UDP connect, bind, or write on a closed socket |
-| `NetTimeoutError` | `message`, `timeoutMs` | Timeout wrappers |
-| `WebSocketError` | `message`, `code` | WebSocket handshake, closed-socket send, or upgrade error |
-| `StreamDownloadError` | `message`, `url`, `status` | HTTP >= 400 or transport error in `downloadToFile` / `streamFetch` |
+| `NetTimeoutError` | `message`, `timeoutMs` | Any operation whose `timeoutMs` expires (`accept`, `read*`, `write`, UDP `recv`, WebSocket `recv`) |
+| `WebSocketError` | `message`, `code` | WebSocket handshake, closed-socket send, protocol, or upgrade error |
+| `StreamDownloadError` | `message`, `url`, `status` | HTTP >= 400, timeout, or transport error in `downloadToFile` / `streamFetch` |
 
 ```ez
 use "net"
@@ -221,7 +257,7 @@ try {
 | `connectTcp` | `async connectTcp(host, port, timeoutMs = 10000)` | Alias for `TcpClient.connect(host, port, timeoutMs)` |
 | `bindUdp` | `async bindUdp(host = "127.0.0.1", port = 0)` | Alias for `UdpEndpoint.bind(host, port)` |
 | `connectWs` | `async connectWs(url, options = nil)` | Alias for `WsClient.connect(url, options)` |
-| `upgradeWebSocket` | `async upgradeWebSocket(tcpConn)` | Completes RFC 6455 server handshake on a `TcpConnection` |
+| `upgradeWebSocket` | `async upgradeWebSocket(tcpConn, timeoutMs = 0)` | Validates RFC 6455 upgrade request and returns a `WsServerConnection` |
 | `streamFetch` | `async streamFetch(url, options = {})` | Async `fetch()` returning metadata dictionary and throwing `StreamDownloadError` on failure |
 | `downloadToFile` | `async downloadToFile(url, pathOrFile, options = {})` | Streams HTTP response to path string or open writable `File` |
 
@@ -231,7 +267,7 @@ try {
 | :--- | :--- | :--- |
 | `TcpServer.listen` | `static async listen(host = "127.0.0.1", port = 0)` | Binds and starts listening; returns `TcpServer` |
 | `accept` | `async accept(timeoutMs = 0)` | Waits for next client; returns `TcpConnection` |
-| `serve` | `async serve(handler)` | Accept loop invoking `handler(conn)` for each client |
+| `serve` | `async serve(handler, onError = nil)` | Concurrent accept loop invoking `handler(conn)` per client; exceptions go to `onError(error, conn)` or stdout |
 | `port` | `port() -> int` | Bound TCP port |
 | `host` | `host() -> string` | Bound IP/host |
 | `isListening` | `isListening() -> bool` | `true` while server is open |
@@ -245,7 +281,7 @@ try {
 | `read` | `async read(maxBytes = 0, timeoutMs = 0)` | Reads next string chunk (`""` on EOF) |
 | `readBytes` | `async readBytes(maxBytes = 0, timeoutMs = 0)` | Reads next chunk as byte `Array<int>` |
 | `readLine` | `async readLine(delimiter = "\n", timeoutMs = 0, maxBytes = 1048576)` | Reads until `delimiter` |
-| `readExact` | `async readExact(n, timeoutMs = 0)` | Reads exactly `n` characters (or until EOF) |
+| `readExact` | `async readExact(n, timeoutMs = 0)` | Reads exactly `n` bytes (or until EOF) |
 | `write` | `async write(data, timeoutMs = 0)` | Writes string or byte `Array<int>`; returns bytes written |
 | `writeLine` | `async writeLine(line, delimiter = "\n", timeoutMs = 0)` | Writes `line + delimiter` |
 | `sendJson` | `async sendJson(obj, timeoutMs = 0)` | Sends `jsonStringify(obj) + "\n"` |

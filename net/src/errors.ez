@@ -2,8 +2,9 @@
 # net/src/errors.ez — Typed networking exception hierarchy
 # ============================================================================
 
-export model NetError {
+export model NetError extends Exception {
     init(message, kind = "NetError") {
+        super(message)
         self.message = message
         self.kind = kind
     }
@@ -15,7 +16,7 @@ export model NetError {
 
 export model ConnectionError extends NetError {
     init(message, host = "", port = 0) {
-        super.init(message, "ConnectionError")
+        super(message, "ConnectionError")
         self.host = host
         self.port = port
     }
@@ -23,22 +24,137 @@ export model ConnectionError extends NetError {
 
 export model NetTimeoutError extends NetError {
     init(message, timeoutMs = 0) {
-        super.init(message, "NetTimeoutError")
+        super(message, "NetTimeoutError")
         self.timeoutMs = timeoutMs
     }
 }
 
 export model WebSocketError extends NetError {
     init(message, code = 1006) {
-        super.init(message, "WebSocketError")
+        super(message, "WebSocketError")
         self.code = code
     }
 }
 
 export model StreamDownloadError extends NetError {
     init(message, url = "", status = 0) {
-        super.init(message, "StreamDownloadError")
+        super(message, "StreamDownloadError")
         self.url = url
         self.status = status
     }
+}
+
+# ── Shared byte helpers ─────────────────────────────────────────────────────
+#
+# EZ strings are character-addressed: len("café") is 4 while its UTF-8 byte
+# length is 5, and substr()/indexOf() count characters. Network protocols count
+# BYTES, so these helpers convert between a string's stored raw bytes and
+# arrays of integers 0..255, and slice/search arrays byte-wise.
+
+# Byte length of a string's stored bytes (len() counts characters).
+export task _netByteLen(value) {
+    give buf_size(buffer(str(value)))
+}
+
+# The raw stored bytes of a string as an array of integers 0..255. Unlike an
+# ord(substr(...)) loop this preserves invalid UTF-8 bytes and embedded NULs.
+export task _netStrToOctets(value) {
+    body = str(value)
+    n = _netByteLen(body)
+    when n == 0 { give [] }
+    ptr = FFI.Memory.alloc(n + 1)
+    FFI.Memory.writeString(ptr, 0, body)
+    result = []
+    i = 0
+    while i < n {
+        push(result, FFI.Memory.readByte(ptr, i) & 255)
+        i = i + 1
+    }
+    FFI.Memory.free(ptr)
+    give result
+}
+
+# Build a string carrying exactly the given bytes (NULs included).
+export task _netOctetsToStr(octets) {
+    n = len(octets)
+    when n == 0 { give "" }
+    ptr = FFI.Memory.alloc(n + 1)
+    i = 0
+    while i < n {
+        FFI.Memory.writeByte(ptr, i, octets[i] & 255)
+        i = i + 1
+    }
+    result = buf_to_str(Buffer.fromPointer(ptr, n))
+    FFI.Memory.free(ptr)
+    give result
+}
+
+# Copy count elements starting at start from a byte array.
+export task _netSliceOctets(octets, start, count) {
+    result = []
+    when count <= 0 { give result }
+    i = start
+    end = start + count
+    when end > len(octets) { end = len(octets) }
+    while i < end {
+        push(result, octets[i])
+        i = i + 1
+    }
+    give result
+}
+
+# Index of `needle` byte array in `hay` at or after `start`, or -1.
+export task _netFindOctets(hay, needle, start) {
+    hn = len(hay)
+    nn = len(needle)
+    when nn == 0 { give start }
+    when start < 0 { start = 0 }
+    i = start
+    while i + nn <= hn {
+        ok = true
+        j = 0
+        while j < nn {
+            when hay[i + j] != needle[j] { ok = false  j = nn }
+            other { j = j + 1 }
+        }
+        when ok { give i }
+        i = i + 1
+    }
+    give -1
+}
+
+# Await a future with an optional timeout in milliseconds. timeoutMs <= 0
+# waits indefinitely. A timeout raises NetTimeoutError instead of leaking the
+# interpreter's generic TimeoutError.
+#
+# The race is built from a spawned waiter + waitAsync timer rather than the
+# native awaitTimeout(): awaitTimeout blocks the VM and only pumps uv with
+# UV_RUN_NOWAIT, which does not deliver libuv socket reads on Windows. Waiting
+# on a future with `await` suspends the VM so the main event loop runs
+# normally and both the operation and the timer can complete.
+export task _netAwait(fut, timeoutMs = 0, what = "Operation") {
+    when timeoutMs <= 0 { give await fut }
+    timerFut = waitAsync(timeoutMs)
+    wrappedFut = spawn(|| {
+        try {
+            v = await fut
+            give {"ok": true, "value": v}
+        } catch (e) {
+            give {"ok": false, "error": e}
+        }
+    }, {"daemon": true})
+    raceFut = spawn(|| {
+        while not isDone(wrappedFut) and not isDone(timerFut) {
+            wait(1)
+        }
+        when isDone(wrappedFut) { give {"timedOut": false} } other { give {"timedOut": true} }
+    }, {"daemon": true})
+    outcome = await raceFut
+    when outcome["timedOut"] {
+        try { cancel(fut) } catch (ce) { }
+        throw NetTimeoutError(what + " timed out after " + str(timeoutMs) + " ms", timeoutMs)
+    }
+    w = await wrappedFut
+    when w["ok"] { give w["value"] }
+    throw w["error"]
 }
