@@ -34,9 +34,9 @@ export model Pointer {
         when not self.owned { throw MemoryError("cannot free borrowed pointer") }
         self.freed = true
         when self._isCallback {
-            os_ffi_free_callback(self.ptr)
+             FFI.Callback.free(self.ptr)
         } other {
-            os_free(self.ptr)
+            FFI.Memory.free(self.ptr)
         }
     }
 
@@ -55,99 +55,100 @@ export model Pointer {
     // Read a null-terminated C string. maxlen caps the read (default 64 KB).
     task readString(maxlen = 65536) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_string_ptr_n(self.ptr, maxlen)
+        give FFI.Memory.readStringN(self.ptr, maxlen)
+        
     }
 
     // Write a string into this memory at byte offset (including trailing NUL).
     task writeString(offset, text) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_string(self.ptr, offset, str(text))
+        FFI.Memory.writeString(self.ptr, offset, str(text))
     }
 
     // ── Byte ─────────────────────────────────────────────────────────────────
 
     task readByte(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_byte(self.ptr, offset)
+        give FFI.Memory.readByte(self.ptr, offset)
     }
     task writeByte(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_byte(self.ptr, offset, val)
+        FFI.Memory.writeByte(self.ptr, offset, val)
     }
 
     // ── 16-bit ───────────────────────────────────────────────────────────────
 
     task readInt16(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_int16(self.ptr, offset)
+        give  FFI.Memory.readInt16(self.ptr, offset)
     }
     task writeInt16(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_int16(self.ptr, offset, val)
+        FFI.Memory.writeInt16(self.ptr, offset, val)
     }
     task readUInt16(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_uint16(self.ptr, offset)
+        give FFI.Memory.readUInt16(self.ptr, offset)
     }
     task writeUInt16(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_uint16(self.ptr, offset, val)
+        FFI.Memory.writeUInt16(self.ptr, offset, val)
     }
 
     // ── 32-bit ───────────────────────────────────────────────────────────────
 
     task readInt32(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_int32(self.ptr, offset)
+        give FFI.Memory.readInt32(self.ptr, offset)
     }
     task writeInt32(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_int32(self.ptr, offset, val)
+        FFI.Memory.writeInt32(self.ptr, offset, val)
     }
     task readUInt32(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_uint32(self.ptr, offset)
+        give FFI.Memory.readUInt32(self.ptr, offset)
     }
     task writeUInt32(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_uint32(self.ptr, offset, val)
+        FFI.Memory.writeUInt32(self.ptr, offset, val)
     }
 
     // ── 64-bit ───────────────────────────────────────────────────────────────
 
     task readInt64(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_int64(self.ptr, offset)
+        give FFI.Memory.readInt64(self.ptr, offset)
     }
     task writeInt64(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_int64(self.ptr, offset, val)
+        FFI.Memory.writeInt64(self.ptr, offset, val)
     }
     task readUInt64(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_uint64(self.ptr, offset)
+        give  FFI.Memory.readUInt64(self.ptr, offset)
     }
     task writeUInt64(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_uint64(self.ptr, offset, val)
+        FFI.Memory.writeUInt64(self.ptr, offset, val)
     }
 
     // ── Floating point ───────────────────────────────────────────────────────
 
     task readFloat32(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_float32(self.ptr, offset)
+        give FFI.Memory.readFloat32(self.ptr, offset)
     }
     task writeFloat32(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_float32(self.ptr, offset, val)
+        FFI.Memory.writeFloat32(self.ptr, offset, val)
     }
     task readFloat64(offset) {
         when self.freed { throw MemoryError("use after free") }
-        give os_read_float64(self.ptr, offset)
+        give FFI.Memory.readFloat64(self.ptr, offset)
     }
     task writeFloat64(offset, val) {
         when self.freed { throw MemoryError("use after free") }
-        os_write_float64(self.ptr, offset, val)
+        FFI.Memory.writeFloat64(self.ptr, offset, val)
     }
 }

@@ -37,7 +37,7 @@ export model Library {
     // this only guards *resolving new symbols*, not stale Function handles.
     task close() {
         when self._closed { give nil }
-        os_free_lib(self.handle)
+        FFI.Library.free(self.handle)
         self._closed = true
         self.handle = 0
         self._cache = {}
@@ -71,7 +71,7 @@ export model Library {
             give fn
         }
 
-        rawPtr = os_get_func(self.handle, nameStr)
+        rawPtr = FFI.Library.getFunction(self.handle, nameStr)
         when rawPtr == 0 {
             throw FFIError("Symbol '" + nameStr + "' not found in DLL")
         }

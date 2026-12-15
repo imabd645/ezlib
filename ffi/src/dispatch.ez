@@ -56,5 +56,5 @@ export task _dispatch(ptr, retTypeStr, sigArray, args) {
         sig = []
         get a in args { push(sig, "ptr") }
     }
-    give os_call_sig_arr(ptr, retTypeStr, sig, args)
+    give FFI.Call.callTypedArray(ptr, retTypeStr, sig, args)
 }

@@ -42,7 +42,7 @@ use "src/utils.ez"
 //   lib = ffi.load("C:/mylib/myffi.dll")
 //
 export task load(dll_name) {
-    handle = os_load_lib(str(dll_name))
+    handle = FFI.Library.load(str(dll_name))
     when handle == 0 {
         throw FFIError("load: failed to open '" + str(dll_name) +
                        "' — file not found or architecture mismatch")
@@ -93,8 +93,8 @@ export task wrap(raw_ptr_address) {
 
 // Low-level struct helpers (kept for scripts that use the raw array API).
 export task packStruct(layoutArray, valuesArray, buffer = nil) {
-    give os_struct_pack(layoutArray, valuesArray, buffer)
+    give FFI.Struct.pack(layoutArray, valuesArray, buffer)
 }
 export task unpackStruct(layoutArray, buffer_or_ptr) {
-    give os_struct_unpack(layoutArray, buffer_or_ptr)
+    give FFI.Struct.unpack(layoutArray, buffer_or_ptr)
 }

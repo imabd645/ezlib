@@ -66,12 +66,12 @@ export task Structure(name, fields) {
             get fname in _self["_fields"] {
                 push(vals, inst[fname])
             }
-            give os_struct_pack(_self["_layout"], vals)
+            give FFI.Struct.pack(_self["_layout"], vals)
         },
 
         // Unpack a Buffer or raw pointer address into a named instance
         "unpack": |_self, bufOrPtr| {
-            vals = os_struct_unpack(_self["_layout"], bufOrPtr)
+            vals = FFI.Struct.unpack(_self["_layout"], bufOrPtr)
             inst = {}
             i    = 0
             get fname in _self["_fields"] {
@@ -83,7 +83,7 @@ export task Structure(name, fields) {
 
         // Allocate a zeroed Buffer sized exactly for this struct
         "alloc": |_self| {
-            give os_struct_alloc(_self["_layout"])
+            give  FFI.Struct.alloc(_self["_layout"])
         }
     }
 }

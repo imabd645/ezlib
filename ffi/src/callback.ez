@@ -31,7 +31,7 @@ export task createCallback(sigArray, retType, ezFunc) {
     }
     rawRet = typeStr(retType)
 
-    rawPtr = os_ffi_create_callback(rawSig, rawRet, ezFunc)
+    rawPtr = FFI.Callback.create(rawSig, rawRet, ezFunc)
     when rawPtr == 0 {
         throw FFIError("createCallback: failed to allocate ffi_closure")
     }

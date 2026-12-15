@@ -13,12 +13,12 @@ use "pointer.ez"
 
 // Read a null-terminated C string from a raw address or Pointer.
 //   maxlen: safety cap on bytes read (default 64 KB).
-export task string_at(ptr, maxlen = 65536) {
+export task string_at(ptr:Pointer, maxlen = 65536) {
     rawAddr = ptr
     when typeOf(ptr) != "integer" and typeOf(ptr) != "number" {
         rawAddr = ptr.ptr   // unwrap a Pointer instance
     }
-    give os_read_string_ptr_n(rawAddr, maxlen)
+    give FFI.Memory.readStringN(rawAddr, maxlen)
 }
 
 // Wrap a raw address or Pointer as a non-owning (borrowed) Pointer.
@@ -32,7 +32,7 @@ export task cast(ptr) {
 
 // Allocate heap memory of `size` bytes (zero-initialised), return an owned Pointer.
 export task alloc(size) {
-    rawPtr = os_alloc(size)
+    rawPtr = FFI.Memory.alloc(size)
     when rawPtr == 0 {
         throw FFIError("alloc: out of memory")
     }
@@ -43,11 +43,11 @@ export task alloc(size) {
 // Caller must call .free() when done.
 export task c_string(text) {
     s      = str(text)
-    rawPtr = os_alloc(len(buffer(s)) + 1)
+    rawPtr = FFI.Memory.alloc(len(buffer(s)) + 1)
     when rawPtr == 0 {
         throw FFIError("c_string: out of memory")
     }
-    os_write_string(rawPtr, 0, s)
+      FFI.Memory.writeString(rawPtr, 0, s)
     give Pointer(rawPtr)
 }
 

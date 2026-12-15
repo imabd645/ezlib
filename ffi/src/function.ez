@@ -13,7 +13,6 @@
 // Both paths share the same _dispatch() core in dispatch.ez.
 // ============================================================================
 use "errors.ez"
-out "Loading function.ez..."
 use "types.ez"
 use "dispatch.ez"
 

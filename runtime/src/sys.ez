@@ -17,8 +17,8 @@ export model SysController {
         give __process_cwd()
     }
 
-    task exit(code) {
-        when code == nil { code = 0 }
+    task exit(code=0) {
+        
         exit(code)
     }
 }
