@@ -1,0 +1,45 @@
+# ============================================================================
+# snapchat — Snapchat Web automation for EZ (built on the browser package)
+#
+#   use "snapchat"
+#
+#   client = await SnapClient.launch({"root": "G:/Snap", "headless": true})
+#   client.setLogger(|m| { out m })
+#   result = await client.sendToFriends()
+#   out "sent " + str(result["processed"]) + " friend(s)"
+#   await client.close()
+#
+# Modular layout:
+#   src/errors.ez     SnapError and specific subclasses
+#   src/util.ez       text normalization, paths, dates, FFI directory listing
+#   src/selectors.ez  selector candidate lists for the Snapchat Web UI
+#   src/js.ez         in-page JS snippets (search scoring, picker, chips, dump)
+#   src/config.ez     SnapConfig: config.json defaults/loading/saving
+#   src/state.ez      SnapState: daily sent history and media rotation
+#   src/media.ez      SnapMedia: image picking and Y4M webcam frame render
+#   src/ui.ez         SnapUI: login wall, chat, camera, picker, send flows
+#   src/client.ez     SnapClient: launch, login, send, repeat, inspect, status
+# ============================================================================
+
+use "browser"
+use "src/errors.ez"
+use "src/util.ez"
+use "src/selectors.ez"
+use "src/js.ez"
+use "src/config.ez"
+use "src/state.ez"
+use "src/media.ez"
+use "src/ui.ez"
+use "src/client.ez"
+
+export SnapError
+export SnapLoginError
+export SnapCameraError
+export SnapSelectorError
+export SnapSendError
+
+export SnapConfig
+export SnapState
+export SnapMedia
+export SnapUI
+export SnapClient

@@ -1,0 +1,6 @@
+use "ssh"
+
+client = await SshClient.connect("server.example.com", {"user": "alice"})
+await client.upload("local.txt", "/tmp/local.txt")
+await client.download("/tmp/remote.txt", "remote.txt")
+out "done"

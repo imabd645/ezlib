@@ -1,0 +1,157 @@
+# ============================================================================
+# ssh/test_ssh.ez — offline tests using fake OpenSSH batch files
+# ============================================================================
+
+use "env" as env
+use "fs" as fs
+use "ssh"
+
+passes = 0
+fails = 0
+task check(name, actual, expected) {
+    when str(actual) == str(expected) {
+        passes = passes + 1
+        out "  [PASS] " + name
+    } other {
+        fails = fails + 1
+        out "  [FAIL] " + name + " expected [" + str(expected) + "] got [" + str(actual) + "]"
+    }
+}
+task checkTrue(name, actual) {
+    check(name, actual == true, true)
+}
+task hasText(name, haystack, needle) {
+    check(name, indexOf(str(haystack), str(needle)) != -1, true)
+}
+
+out "-- ssh --"
+checkTrue("OpenSSH ssh is available", SshClient.available())
+ver = SshClient.version()
+hasText("version reports OpenSSH", ver, "OpenSSH")
+
+base = replace(str(env.sys("TEMP", "")), "\\", "/")
+root = base + "/ez_ssh_test_" + str(floor(clock() * 1000000))
+fs.mkdirAll(root)
+nl = chr(13) + chr(10)
+
+fakeSsh = root + "/fake_ssh.cmd"
+fs.mkdirAll(fs.dirname(fakeSsh))
+writeFile(fakeSsh,
+    "@echo off" + nl +
+    "set /p FIRST=" + nl +
+    "echo ARGS: %*" + nl +
+    "echo FIRST: %FIRST%" + nl +
+    "exit /b 0" + nl)
+
+fakeFail = root + "/fake_ssh_fail.cmd"
+writeFile(fakeFail,
+    "@echo off" + nl +
+    "echo partial out" + nl +
+    "echo boom stderr 1>&2" + nl +
+    "exit /b 5" + nl)
+
+shellLog = root + "/shell_log.txt"
+fakeShell = root + "/fake_shell.cmd"
+writeFile(fakeShell,
+    "@echo off" + nl +
+    "echo SHELL: %* > \"" + shellLog + "\"" + nl +
+    "exit /b 0" + nl)
+
+scpLog = root + "/scp_log.txt"
+fakeScp = root + "/fake_scp.cmd"
+writeFile(fakeScp,
+    "@echo off" + nl +
+    "echo SCP: %*" + nl +
+    "echo %* >> \"" + scpLog + "\"" + nl +
+    "exit /b 0" + nl)
+
+fakeSftp = root + "/fake_sftp.cmd"
+writeFile(fakeSftp,
+    "@echo off" + nl +
+    "echo SFTP: %*" + nl +
+    "exit /b 0" + nl)
+
+opts = {
+    "user": "alice",
+    "port": 2222,
+    "identity": "C:/keys/id_ed25519",
+    "strictHostKeyChecking": "no",
+    "connectTimeoutMs": 5000,
+    "options": {"ServerAliveInterval": "30"},
+    "sshPath": fakeSsh,
+    "scpPath": fakeScp,
+    "sftpPath": fakeSftp
+}
+client = await SshClient.connect("example.com", opts)
+
+res = await client.run("echo hello world")
+outText = str(res["stdout"])
+check("run exit code 0", res["exitCode"], 0)
+check("run ok true", res["ok"], true)
+hasText("run uses -T", outText, "-T")
+hasText("run uses port -p 2222", outText, "-p 2222")
+hasText("run uses identity file", outText, "C:/keys/id_ed25519")
+hasText("run uses BatchMode=yes", outText, "BatchMode=yes")
+hasText("run uses StrictHostKeyChecking", outText, "StrictHostKeyChecking=no")
+hasText("run uses ConnectTimeout=5", outText, "ConnectTimeout=5")
+hasText("run uses extra -o option", outText, "ServerAliveInterval=30")
+hasText("run target user@host", outText, "alice@example.com")
+hasText("run feeds command via stdin", outText, "FIRST: echo hello world")
+
+resFail = await client.run("bad command", {"sshPath": fakeFail})
+check("failed run exit code preserved", resFail["exitCode"], 5)
+check("failed run ok false", resFail["ok"], false)
+hasText("failed run stderr captured", resFail["stderr"], "boom stderr")
+hasText("failed run stdout captured", resFail["stdout"], "partial out")
+
+execErr = false
+try {
+    await client.exec("bad command", {"sshPath": fakeFail})
+} catch (SshError e) {
+    execErr = true
+}
+checkTrue("exec throws SshError on non-zero exit", execErr)
+
+out1 = await client.exec("echo ok", {"sshPath": fakeSsh})
+hasText("exec returns stdout", out1, "FIRST: echo ok")
+
+localFile = root + "/local_upload.txt"
+writeFile(localFile, "upload data")
+up = await client.upload(localFile, "/remote/dir/file.txt")
+checkTrue("upload succeeds", up)
+log1 = readFile(scpLog)
+hasText("upload uses -P port", log1, "-P 2222")
+hasText("upload target remote path", log1, "alice@example.com:/remote/dir/file.txt")
+hasText("upload includes local path", log1, localFile)
+
+dl = await client.download("/remote/dir/file.txt", localFile)
+checkTrue("download succeeds", dl)
+log2 = readFile(scpLog)
+hasText("download remote path", log2, "alice@example.com:/remote/dir/file.txt")
+hasText("download local destination", log2, localFile)
+
+sftpRes = await client.sftpBatch("ls -l \"/tmp\"")
+check("sftpBatch exit 0", sftpRes["exitCode"], 0)
+hasText("sftpBatch target user@host", sftpRes["stdout"], "alice@example.com")
+hasText("sftpBatch uses -b", sftpRes["stdout"], "-b")
+hasText("sftpBatch uses -P port", sftpRes["stdout"], "-P 2222")
+
+lst = await client.list("/tmp")
+hasText("list returns stdout", lst["stdout"], "SFTP:")
+
+availFake = SshClient.available({"sshPath": fakeSsh})
+checkTrue("available recognizes explicit sshPath", availFake)
+
+shellCode = await client.shell({"sshPath": fakeShell})
+check("shell returns exit code", shellCode, 0)
+shellLogText = readFile(shellLog)
+hasText("shell target user@host", shellLogText, "alice@example.com")
+
+fs.removeAll(root)
+
+out ""
+out "========================================"
+out " passed: " + str(passes) + "   failed: " + str(fails)
+out "========================================"
+when fails > 0 { exit(1) }
+exit(0)

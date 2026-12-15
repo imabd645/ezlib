@@ -1,0 +1,49 @@
+# ============================================================================
+# snapchat/src/errors.ez — typed errors
+# ============================================================================
+
+export model SnapError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "SnapError: " + str(self.message) }
+}
+
+export model SnapLoginError extends SnapError {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "SnapLoginError: " + str(self.message) }
+}
+
+export model SnapCameraError extends SnapError {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "SnapCameraError: " + str(self.message) }
+}
+
+export model SnapSelectorError extends SnapError {
+    init(message, selector = "") {
+        super(message)
+        self.message = message
+        self.selector = selector
+    }
+
+    task toString() { give "SnapSelectorError: " + str(self.message) }
+}
+
+export model SnapSendError extends SnapError {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "SnapSendError: " + str(self.message) }
+}

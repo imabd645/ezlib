@@ -1,0 +1,5 @@
+use "ssh"
+
+client = await SshClient.connect("server.example.com", {"user": "alice"})
+code = await client.shell({"batchMode": false})
+out "shell exited with " + str(code)

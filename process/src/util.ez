@@ -1,0 +1,126 @@
+# ============================================================================
+# process/src/util.ez — option/path/quoting/temp helpers
+# ============================================================================
+
+use "env" as env
+use "fs" as fs
+use "process/src/errors.ez"
+
+export task processOpt(options, key, fallback = nil) {
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        when has_key(options, key) and options[key] != nil { give options[key] }
+    }
+    give fallback
+}
+
+export task processCopyDict(options) {
+    d = {}
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        get k in keys(options) { d[k] = options[k] }
+    }
+    give d
+}
+
+export task processJoin(a, b) {
+    left = replace(str(a), "\\", "/")
+    right = replace(str(b), "\\", "/")
+    while endsWith(left, "/") and len(left) > 1 { left = substr(left, 0, len(left) - 1) }
+    while startsWith(right, "/") { right = substr(right, 1, len(right) - 1) }
+    when left == "" { give right }
+    when right == "" { give left }
+    give left + "/" + right
+}
+
+export task processToBackslash(path) {
+    give replace(str(path), "/", "\\")
+}
+
+# Quote one argument for cmd.exe / batch execution. Simple safe tokens are
+# passed through unquoted; everything else is wrapped in double quotes.
+export task processQuoteArg(value) {
+    s = str(value)
+    when s == "" { give "\"\"" }
+    safeChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:/\\=@,+"
+    needsQuote = false
+    i = 0
+    while i < len(s) {
+        when indexOf(safeChars, substr(s, i, 1)) == -1 { needsQuote = true }
+        i = i + 1
+    }
+    when not needsQuote { give s }
+    t = replace(s, "\"", "\\\"")
+    give "\"" + t + "\""
+}
+
+export task processQuotePath(path) {
+    give "\"" + replace(str(path), "/", "\\") + "\""
+}
+
+export task processNewTempDir() {
+    base = str(env.sys("TEMP", ""))
+    when base == "" { base = str(env.sys("TMP", "")) }
+    when base == "" { base = replace(__process_cwd(), "\\", "/") }
+    dir = processJoin(base, "ez_process_" + str(__process_pid()) + "_" + str(floor(clock() * 1000000)))
+    fs.mkdirAll(dir)
+    give dir
+}
+
+export task processCleanupDir(dir) {
+    try { fs.removeAll(str(dir)) } catch (e) { }
+    give nil
+}
+
+export task processReadFileSafe(path) {
+    try {
+        when fs.exists(str(path)) { give readFile(str(path)) }
+    } catch (e) { }
+    give ""
+}
+
+export task processWriteFileSafe(path, content) {
+    try {
+        writeFile(str(path), str(content))
+        give true
+    } catch (e) {
+        give false
+    }
+}
+
+export task processSetEnvLine(key, value) {
+    k = str(key)
+    v = replace(str(value), "%", "%%")
+    v = replace(v, "\"", "\\\"")
+    give "set \"" + k + "=" + v + "\""
+}
+
+# Build the batch file line for a command.
+# Shell mode: raw command text. Direct mode: call "exe" arg1 arg2 ...
+export task processCommandLine(command, options) {
+    argsOpt = nil
+    shellOpt = nil
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        when has_key(options, "args") { argsOpt = options["args"] }
+        when has_key(options, "shell") and options["shell"] != nil { shellOpt = options["shell"] == true }
+    }
+    useShell = true
+    when shellOpt != nil {
+        useShell = shellOpt
+    } other when argsOpt != nil {
+        useShell = false
+    }
+    when useShell {
+        give str(command)
+    }
+
+    exe = str(command)
+    when startsWith(exe, "\"") and endsWith(exe, "\"") and len(exe) >= 2 {
+        exe = substr(exe, 1, len(exe) - 2)
+    }
+    line = "call " + processQuoteArg(exe)
+    when typeOf(argsOpt) == "array" {
+        get a in argsOpt {
+            line = line + " " + processQuoteArg(a)
+        }
+    }
+    give line
+}

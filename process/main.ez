@@ -1,0 +1,33 @@
+# ============================================================================
+# process — Process management & startup registration for EZ
+# ============================================================================
+
+use "process/src/errors.ez"
+use "process/src/util.ez"
+use "process/src/process.ez"
+use "process/src/startup.ez"
+
+export ProcessError
+export Process
+export Startup
+
+# Convenience wrappers
+export task runProcess(command, options = nil) {
+    give await Process.run(command, options)
+}
+
+export task startProcess(command, options = nil) {
+    give await Process.start(command, options)
+}
+
+export task addToStartup(name, command, options = nil) {
+    give await Startup.add(name, command, options)
+}
+
+export task removeFromStartup(name, options = nil) {
+    give await Startup.remove(name, options)
+}
+
+export task listStartup(options = nil) {
+    give await Startup.list(options)
+}

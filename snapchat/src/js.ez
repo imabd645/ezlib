@@ -1,0 +1,328 @@
+# ============================================================================
+# snapchat/src/js.ez — in-page JavaScript snippets for Snapchat Web UI
+# ============================================================================
+
+# In-page fetch/XHR recorder. Installed via addInitScript so Snapchat's app
+# code is wrapped before it starts. Captures response status/body/grpc-status
+# for send confirmation even when the request goes through a Service Worker
+# (where page-session CDP Network events may not be reported).
+export task snapJsInstallNetHook() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, "  if (window.__ezNetHooked) { if (!window.__ezNetLog) { window.__ezNetLog = []; } return true; }")
+    push(parts, "  window.__ezNetHooked = true;")
+    push(parts, "  window.__ezNetLog = [];")
+    push(parts, "  function ezPush(entry) { try { window.__ezNetLog.push(entry); if (window.__ezNetLog.length > 300) { window.__ezNetLog.shift(); } } catch (e) {} }")
+    push(parts, "  function ezRecord(url, method, status, grpc, body) {")
+    push(parts, "    var m = String(method || 'GET').toUpperCase();")
+    push(parts, "    var u = String(url || '');")
+    push(parts, "    var interesting = m !== 'GET' || u.indexOf('Create') !== -1 || u.indexOf('snapchat') !== -1;")
+    push(parts, "    if (interesting) { ezPush({url: u, method: m, status: Number(status || 0), grpc: grpc === null || grpc === undefined ? '' : String(grpc), body: String(body || '').slice(0, 4000)}); }")
+    push(parts, "  }")
+    push(parts, "  try {")
+    push(parts, "    var origFetch = window.fetch;")
+    push(parts, "    if (origFetch) {")
+    push(parts, "      window.fetch = function(input, init) {")
+    push(parts, "        var url = ''; var method = 'GET';")
+    push(parts, "        try { url = typeof input === 'string' ? input : (input && input.url) || ''; method = (init && init.method) || (input && input.method) || 'GET'; } catch (e) {}")
+    push(parts, "        var p = origFetch.apply(this, arguments);")
+    push(parts, "        try {")
+    push(parts, "          return p.then(function(res) {")
+    push(parts, "            try {")
+    push(parts, "              var grpc = null; try { grpc = res.headers ? res.headers.get('grpc-status') : null; } catch (e) {}")
+    push(parts, "              var m = String(method || 'GET').toUpperCase();")
+    push(parts, "              var interesting = m !== 'GET' || String(url).indexOf('Create') !== -1 || String(url).indexOf('snapchat') !== -1;")
+    push(parts, "              if (interesting && res.clone) {")
+    push(parts, "                try { res.clone().text().then(function(b) { ezRecord(url, method, res.status, grpc, b); }).catch(function() { ezRecord(url, method, res.status, grpc, ''); }); }")
+    push(parts, "                catch (e) { ezRecord(url, method, res.status, grpc, ''); }")
+    push(parts, "              }")
+    push(parts, "            } catch (e) {}")
+    push(parts, "            return res;")
+    push(parts, "          });")
+    push(parts, "        } catch (e) { return p; }")
+    push(parts, "      };")
+    push(parts, "    }")
+    push(parts, "  } catch (e) {}")
+    push(parts, "  try {")
+    push(parts, "    var origOpen = XMLHttpRequest.prototype.open;")
+    push(parts, "    var origSend = XMLHttpRequest.prototype.send;")
+    push(parts, "    XMLHttpRequest.prototype.open = function(method, url) { this.__ezUrl = url; this.__ezMethod = method; return origOpen.apply(this, arguments); };")
+    push(parts, "    XMLHttpRequest.prototype.send = function() {")
+    push(parts, "      var xhr = this;")
+    push(parts, "      try { xhr.addEventListener('loadend', function() {")
+    push(parts, "        try { ezRecord(xhr.__ezUrl || '', xhr.__ezMethod || 'GET', xhr.status, xhr.getResponseHeader ? xhr.getResponseHeader('grpc-status') : null, xhr.responseText || ''); } catch (e) {}")
+    push(parts, "      }); } catch (e) {}")
+    push(parts, "      return origSend.apply(this, arguments);")
+    push(parts, "    };")
+    push(parts, "  } catch (e) {}")
+    push(parts, "  return true;")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsResetNetLog() {
+    give "(function() { try { window.__ezNetLog = []; } catch (e) {} return true; })()"
+}
+
+export task snapJsNetLog() {
+    give "(function() { try { return window.__ezNetLog || []; } catch (e) { return []; } })()"
+}
+
+export task snapJsHelpersText() {
+    lines = []
+    push(lines, "function snapClean(t) {")
+    push(lines, "  var s = String(t === null || t === undefined ? '' : t).trim();")
+    push(lines, "  var out = '';")
+    push(lines, "  var sp = false;")
+    push(lines, "  for (var i = 0; i < s.length; i++) {")
+    push(lines, "    var c = s.charCodeAt(i);")
+    push(lines, "    if (c <= 32) { if (!sp) { out += ' '; sp = true; } }")
+    push(lines, "    else { out += s.charAt(i); sp = false; }")
+    push(lines, "  }")
+    push(lines, "  return out;")
+    push(lines, "}")
+    push(lines, "function snapNorm(t) {")
+    push(lines, "  var s = snapClean(t).toLowerCase();")
+    push(lines, "  while (s.charAt(0) === '@') { s = s.substring(1); }")
+    push(lines, "  return s;")
+    push(lines, "}")
+    push(lines, "function snapWordChar(ch) {")
+    push(lines, "  if (!ch) { return false; }")
+    push(lines, "  var c = ch.charCodeAt(0);")
+    push(lines, "  return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;")
+    push(lines, "}")
+    push(lines, "function snapHasWord(hay, target) {")
+    push(lines, "  if (!target) { return false; }")
+    push(lines, "  var idx = hay.indexOf(target);")
+    push(lines, "  while (idx !== -1) {")
+    push(lines, "    var before = idx > 0 ? hay.charAt(idx - 1) : '';")
+    push(lines, "    var afterPos = idx + target.length;")
+    push(lines, "    var after = afterPos < hay.length ? hay.charAt(afterPos) : '';")
+    push(lines, "    if (!snapWordChar(before) && !snapWordChar(after)) { return true; }")
+    push(lines, "    idx = hay.indexOf(target, idx + 1);")
+    push(lines, "  }")
+    push(lines, "  return false;")
+    push(lines, "}")
+    push(lines, "function snapIsSendText(t) {")
+    push(lines, "  var low = String(t || '').trim().toLowerCase();")
+    push(lines, "  return low.indexOf('send') === 0 && (low.length === 4 || !snapWordChar(low.charAt(4)));")
+    push(lines, "}")
+    give join(lines, "\n")
+}
+
+# Pick the best visible sidebar search-result row for `friend` and tag it with
+# a data-snap-pick attribute; returns the token or "".
+export task snapJsPickResult(friend, selectors) {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, snapJsHelpersText())
+    push(parts, "  var selectors = " + to_json(selectors) + ";")
+    push(parts, "  var target = snapNorm(" + to_json(str(friend)) + ");")
+    push(parts, "  if (!target) { return ''; }")
+    push(parts, "  var best = null;")
+    push(parts, "  var bestScore = 0;")
+    push(parts, "  for (var si = 0; si < selectors.length; si++) {")
+    push(parts, "    var rows;")
+    push(parts, "    try { rows = document.querySelectorAll(selectors[si]); } catch (e) { continue; }")
+    push(parts, "    var limit = rows.length; if (limit > 80) { limit = 80; }")
+    push(parts, "    for (var i = 0; i < limit; i++) {")
+    push(parts, "      var row = rows[i];")
+    push(parts, "      var rect = row.getBoundingClientRect();")
+    push(parts, "      var cs = window.getComputedStyle(row);")
+    push(parts, "      if (rect.width === 0 || rect.height === 0 || cs.visibility === 'hidden' || cs.display === 'none') { continue; }")
+    push(parts, "      var text = snapNorm(row.innerText);")
+    push(parts, "      var aria = snapNorm(row.getAttribute('aria-label'));")
+    push(parts, "      var hay = (aria + ' ' + text).trim();")
+    push(parts, "      if (!hay) { continue; }")
+    push(parts, "      var score = 0;")
+    push(parts, "      if (text.indexOf(target) === 0 || aria.indexOf(target) === 0) { score = 30; }")
+    push(parts, "      else if (snapHasWord(hay, target)) { score = 20; }")
+    push(parts, "      else if (hay.indexOf(target) !== -1) { score = 10; }")
+    push(parts, "      else { continue; }")
+    push(parts, "      if (hay.length < 90) { score += 3; }")
+    push(parts, "      if (score > bestScore) { best = row; bestScore = score; }")
+    push(parts, "    }")
+    push(parts, "  }")
+    push(parts, "  if (!best) { return ''; }")
+    push(parts, "  var token = 'snap-pick-' + String(Date.now()) + '-' + String(Math.floor(Math.random() * 1000000));")
+    push(parts, "  best.setAttribute('data-snap-pick', token);")
+    push(parts, "  return token;")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsClearPickAttr() {
+    give "(function() { var els = document.querySelectorAll('[data-snap-pick]'); for (var i = 0; i < els.length; i++) { els[i].removeAttribute('data-snap-pick'); } return true; })()"
+}
+
+# Names shown as chosen-recipient chips in the Send To footer, on the same
+# horizontal line as the Send button.
+export task snapJsSelectedRecipients() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, snapJsHelpersText())
+    push(parts, "  var send = null;")
+    push(parts, "  var subs = document.querySelectorAll('button[type=\"submit\"]');")
+    push(parts, "  for (var i = 0; i < subs.length; i++) {")
+    push(parts, "    if (snapIsSendText(subs[i].innerText || '')) { send = subs[i]; break; }")
+    push(parts, "  }")
+    push(parts, "  if (!send) { return null; }")
+    push(parts, "  var sr = send.getBoundingClientRect();")
+    push(parts, "  var sy = (sr.top + sr.bottom) / 2;")
+    push(parts, "  var node = send.parentElement;")
+    push(parts, "  for (var depth = 0; depth < 4 && node; depth++) {")
+    push(parts, "    var all = node.querySelectorAll('li, [role=\"listitem\"]');")
+    push(parts, "    var items = [];")
+    push(parts, "    for (var k = 0; k < all.length; k++) {")
+    push(parts, "      var li = all[k];")
+    push(parts, "      if (li.contains(send) || send.contains(li)) { continue; }")
+    push(parts, "      var r = li.getBoundingClientRect();")
+    push(parts, "      if (r.width === 0 || r.height === 0 || r.height > 60) { continue; }")
+    push(parts, "      var cy = (r.top + r.bottom) / 2;")
+    push(parts, "      if (Math.abs(cy - sy) > 25) { continue; }")
+    push(parts, "      items.push(li);")
+    push(parts, "    }")
+    push(parts, "    if (items.length) {")
+    push(parts, "      var chips = [];")
+    push(parts, "      for (var j = 0; j < items.length; j++) {")
+    push(parts, "        var lines = String(items[j].innerText || '').trim().split(String.fromCharCode(10));")
+    push(parts, "        var text = lines.length ? lines[0].trim() : '';")
+    push(parts, "        if (text && chips.indexOf(text) === -1) { chips.push(text); }")
+    push(parts, "      }")
+    push(parts, "      return chips;")
+    push(parts, "    }")
+    push(parts, "    node = node.parentElement;")
+    push(parts, "  }")
+    push(parts, "  return [];")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+# Heading and recipient rows of the Send To picker in DOM order, restricted to
+# the picker panel (right-most searchbox) above the footer.
+export task snapJsPickerItems() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, snapJsHelpersText())
+    push(parts, "  var inputs = Array.prototype.slice.call(document.querySelectorAll('input[role=\"searchbox\"], input[placeholder*=\"search\" i]')).filter(function(e) {")
+    push(parts, "    var r = e.getBoundingClientRect();")
+    push(parts, "    return r.width > 0 && r.height > 0;")
+    push(parts, "  });")
+    push(parts, "  inputs.sort(function(a, b) { return b.getBoundingClientRect().x - a.getBoundingClientRect().x; });")
+    push(parts, "  var si = inputs.length ? inputs[0].getBoundingClientRect() : null;")
+    push(parts, "  var send = null;")
+    push(parts, "  var subs = document.querySelectorAll('button[type=\"submit\"]');")
+    push(parts, "  for (var i = 0; i < subs.length; i++) {")
+    push(parts, "    if (snapIsSendText(subs[i].innerText || '')) { send = subs[i]; break; }")
+    push(parts, "  }")
+    push(parts, "  var sr = send ? send.getBoundingClientRect() : null;")
+    push(parts, "  var out = [];")
+    push(parts, "  var all = document.querySelectorAll('li, [role=\"listitem\"]');")
+    push(parts, "  for (var j = 0; j < all.length; j++) {")
+    push(parts, "    var el = all[j];")
+    push(parts, "    var r = el.getBoundingClientRect();")
+    push(parts, "    if (r.width === 0 || r.height === 0 || r.height > 120) { continue; }")
+    push(parts, "    if (si && !(r.x > si.x - 150 && r.x < si.x && r.right > si.x + 60)) { continue; }")
+    push(parts, "    if (sr && r.y > sr.y - 25) { continue; }")
+    push(parts, "    var text = snapClean(el.innerText || '');")
+    push(parts, "    if (!text || text.length > 90) { continue; }")
+    push(parts, "    out.push({ i: j, text: text, h: Math.round(r.height) });")
+    push(parts, "  }")
+    push(parts, "  return out;")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsPickerSearchBoxes(selector) {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, "  var sel = " + to_json(str(selector)) + ";")
+    push(parts, "  var els = document.querySelectorAll(sel);")
+    push(parts, "  var out = [];")
+    push(parts, "  for (var i = 0; i < els.length; i++) {")
+    push(parts, "    var r = els[i].getBoundingClientRect();")
+    push(parts, "    out.push({ i: i, x: r.x, w: r.width, h: r.height, vis: r.width > 0 && r.height > 0 });")
+    push(parts, "  }")
+    push(parts, "  return out;")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsWebcamReady() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, "  var v = document.querySelector('video#local-video') || document.querySelector('video');")
+    push(parts, "  return !!v && v.videoWidth > 0 && !v.paused && v.readyState >= 2;")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsHasVideoDevice() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, "  try {")
+    push(parts, "    return navigator.mediaDevices.enumerateDevices().then(function(devices) {")
+    push(parts, "      var count = 0;")
+    push(parts, "      for (var i = 0; i < devices.length; i++) {")
+    push(parts, "        if (devices[i].kind === 'videoinput') { count++; }")
+    push(parts, "      }")
+    push(parts, "      return count > 0;")
+    push(parts, "    }).catch(function() { return false; });")
+    push(parts, "  } catch (e) { return false; }")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsDismissCookie() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, "  var names = ['Accept all', 'Accept All', 'Accept', 'Allow all', 'Got it'];")
+    push(parts, "  var btns = document.querySelectorAll('button');")
+    push(parts, "  for (var i = 0; i < btns.length; i++) {")
+    push(parts, "    var b = btns[i];")
+    push(parts, "    var r = b.getBoundingClientRect();")
+    push(parts, "    if (r.width === 0 || r.height === 0) { continue; }")
+    push(parts, "    var t = String(b.innerText || '').trim();")
+    push(parts, "    for (var j = 0; j < names.length; j++) {")
+    push(parts, "      if (t === names[j]) { b.click(); return t; }")
+    push(parts, "    }")
+    push(parts, "  }")
+    push(parts, "  return '';")
+    push(parts, "})()")
+    give join(parts, "\n")
+}
+
+export task snapJsElementDump() {
+    parts = []
+    push(parts, "(function() {")
+    push(parts, snapJsHelpersText())
+    push(parts, "  var result = [];")
+    push(parts, "  var seen = {};")
+    push(parts, "  var nodes = document.querySelectorAll('button, a, input, textarea, select, [role], [contenteditable=\"true\"], [data-testid]');")
+    push(parts, "  for (var i = 0; i < nodes.length; i++) {")
+    push(parts, "    var el = nodes[i];")
+    push(parts, "    var rect = el.getBoundingClientRect();")
+    push(parts, "    if (rect.width === 0 || rect.height === 0) { continue; }")
+    push(parts, "    var style = window.getComputedStyle(el);")
+    push(parts, "    if (style.visibility === 'hidden' || style.display === 'none') { continue; }")
+    push(parts, "    var raw = el.innerText || el.value || el.getAttribute('aria-label') || '';")
+    push(parts, "    var item = {")
+    push(parts, "      tag: el.tagName.toLowerCase(),")
+    push(parts, "      role: el.getAttribute('role'),")
+    push(parts, "      aria: el.getAttribute('aria-label'),")
+    push(parts, "      placeholder: el.getAttribute('placeholder'),")
+    push(parts, "      testid: el.getAttribute('data-testid'),")
+    push(parts, "      type: el.getAttribute('type'),")
+    push(parts, "      text: snapClean(raw).slice(0, 100),")
+    push(parts, "      html: el.outerHTML.slice(0, 200)")
+    push(parts, "    };")
+    push(parts, "    var key = JSON.stringify(item);")
+    push(parts, "    if (seen[key]) { continue; }")
+    push(parts, "    seen[key] = true;")
+    push(parts, "    result.push(item);")
+    push(parts, "    if (result.length >= 500) { break; }")
+    push(parts, "  }")
+    push(parts, "  return result;")
+    push(parts, "})()")
+    give join(parts, "\n")
+}

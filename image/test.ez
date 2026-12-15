@@ -1,0 +1,102 @@
+# ============================================================================
+# image/test.ez — tests for pure-EZ GDI+ FFI image package
+# ============================================================================
+
+use "image"
+
+passes = 0
+fails = 0
+task check(name, actual, expected) {
+    when str(actual) == str(expected) {
+        passes = passes + 1
+        out "  [PASS] " + name
+    } other {
+        fails = fails + 1
+        out "  [FAIL] " + name + " expected [" + str(expected) + "] got [" + str(actual) + "]"
+    }
+}
+
+task checkTrue(name, actual) {
+    check(name, actual == true, true)
+}
+
+root = "C:/Users/HP/AppData/Local/Temp/ez_image_test"
+system("mkdir \"" + root + "\" >NUL 2>&1")
+
+# Build a minimal 4x4 24-bit BMP in pure EZ (red top-left, green top-right,
+# blue bottom-left, white bottom-right).
+w = 4
+h = 4
+rowSize = 12
+b = []
+push(b, 66)  push(b, 77)
+fileSize = 54 + rowSize * h
+push(b, fileSize & 255)
+push(b, (fileSize >> 8) & 255)
+push(b, (fileSize >> 16) & 255)
+push(b, (fileSize >> 24) & 255)
+i = 0
+while i < 4 { push(b, 0)  i = i + 1 }
+push(b, 54)  push(b, 0)  push(b, 0)  push(b, 0)
+push(b, 40)  push(b, 0)  push(b, 0)  push(b, 0)
+push(b, w)   push(b, 0)  push(b, 0)  push(b, 0)
+push(b, h)   push(b, 0)  push(b, 0)  push(b, 0)
+push(b, 1)   push(b, 0)
+push(b, 24)  push(b, 0)
+push(b, 0)   push(b, 0)  push(b, 0)  push(b, 0)
+push(b, rowSize * h) push(b, 0) push(b, 0) push(b, 0)
+i = 0
+while i < 16 { push(b, 0)  i = i + 1 }
+
+# BMP rows are bottom-up. Bottom row: blue, blue, white, white.
+# Top row: red, red, green, green.
+row = 0
+while row < 4 {
+    col = 0
+    while col < 4 {
+        isTop = row < 2
+        isLeft = col < 2
+        r = 0  g = 0  bl = 0
+        when isTop and isLeft { r = 255 } other when isTop { g = 255 } other when isLeft { bl = 255 } other { r = 255  g = 255  bl = 255 }
+        push(b, bl)  push(b, g)  push(b, r)
+        col = col + 1
+    }
+    row = row + 1
+}
+bmpPath = root + "/quad.bmp"
+writeFile(bmpPath, bytesToString(b))
+
+out "-- image --"
+check("image available", Image.available(), true)
+info = await Image.info(bmpPath)
+check("info width", info["width"], 4)
+check("info height", info["height"], 4)
+check("width helper", await Image.width(bmpPath), 4)
+check("height helper", await Image.height(bmpPath), 4)
+
+outPath = root + "/quad.y4m"
+start = clock()
+res = await Image.toY4M(bmpPath, outPath, 406, 720, 30)
+check("toY4M returns path", res, outPath)
+checkTrue("toY4M wrote file", File.exists(outPath))
+expectedSize = 49 + 406 * 720 + 2 * 203 * 360
+check("Y4M exact frame size", File.size(outPath), expectedSize)
+raw = readFile(outPath)
+checkTrue("Y4M header is valid", startsWith(raw, "YUV4MPEG2 W406 H720 F30:1 Ip A1:1 C420jpeg" + chr(10) + "FRAME" + chr(10)))
+
+oddErr = false
+try { await Image.toY4M(bmpPath, root + "/bad.y4m", 405, 720, 30) } catch (ImageError e) { oddErr = true }
+check("rejects odd dimensions", oddErr, true)
+
+badErr = false
+try { await Image.info(root + "/missing.png") } catch (ImageError e) { badErr = true }
+check("missing image raises ImageError", badErr, true)
+
+system("rmdir /s /q \"" + root + "\" >NUL 2>&1")
+
+out ""
+out "========================================"
+out " passed: " + str(passes) + "   failed: " + str(fails)
+out "========================================"
+when fails > 0 { exit(1) }
+exit(0)

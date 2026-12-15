@@ -1,0 +1,400 @@
+# ============================================================================
+# browser/src/browser.ez — Browser (launch/connect) and BrowserContext
+# ============================================================================
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+use "browser/src/launcher.ez"
+use "browser/src/cdp.ez"
+use "browser/src/page.ez"
+
+export model Browser {
+    init(connection, options = nil) {
+        self.connection = connection
+        self.options = options
+        self.endpoint = ""
+        self.executablePath = ""
+        self.userDataDir = ""
+        self.temporaryProfile = false
+        self.launched = false
+        self._closed = false
+        self._contexts = []
+        self._versionInfo = nil
+    }
+
+    static task launch(options = nil) {
+        info = browserLaunch(options)
+        conn = nil
+        connectTimeout = floor(browserOpt(options, "connectTimeoutMs", 10000))
+        try {
+            conn = await CdpConnection.connect(info["wsEndpoint"], connectTimeout)
+        } catch (e) {
+            when info["temporaryProfile"] { browserRemoveDir(info["userDataDir"]) }
+            throw LaunchError("Browser launched but CDP connection failed: " + str(e), info["executablePath"])
+        }
+        b = Browser(conn, options)
+        b.endpoint = info["wsEndpoint"]
+        b.executablePath = info["executablePath"]
+        b.userDataDir = info["userDataDir"]
+        b.temporaryProfile = info["temporaryProfile"]
+        b.launched = true
+        give b
+    }
+
+    static task connect(endpoint, options = nil) {
+        wsEndpoint = browserResolveEndpoint(endpoint)
+        timeoutMs = floor(browserOpt(options, "timeoutMs", 10000))
+        conn = nil
+        try {
+            conn = await CdpConnection.connect(wsEndpoint, timeoutMs)
+        } catch (e) {
+            throw LaunchError("Could not connect to browser at " + str(endpoint) + ": " + str(e), "")
+        }
+        b = Browser(conn, options)
+        b.endpoint = wsEndpoint
+        b.launched = false
+        give b
+    }
+
+    task _ensureConnected() {
+        when self._closed or self.connection == nil {
+            throw BrowserError("Browser is closed")
+        }
+        when not self.connection.isOpen() {
+            throw BrowserError("Browser connection is closed")
+        }
+        give nil
+    }
+
+    task isConnected() {
+        when self._closed or self.connection == nil { give false }
+        give self.connection.isOpen()
+    }
+
+    task wsEndpoint() {
+        give self.endpoint
+    }
+
+    task executablePathValue() {
+        give self.executablePath
+    }
+
+    task version() {
+        when self._versionInfo != nil { give self._versionInfo }
+        self._ensureConnected()
+        res = await self.connection.command("Browser.getVersion", {}, nil, floor(browserOpt(self.options, "defaultTimeout", 30000)))
+        when typeOf(res) != "dictionary" and typeOf(res) != "dict" { res = {} }
+        self._versionInfo = res
+        give res
+    }
+
+    # Use the profile's default context (the persistent profile's cookies,
+    # localStorage and IndexedDB). Unlike newContext(), this is NOT isolated:
+    # a login done in this context is saved in the profile and reused later.
+    task defaultContext(options = nil) {
+        self._ensureConnected()
+        ctxOpts = {}
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            get k in keys(options) { ctxOpts[k] = options[k] }
+        }
+        when typeOf(self.options) == "dictionary" or typeOf(self.options) == "dict" {
+            inheritKeys = ["defaultTimeout", "defaultNavigationTimeout", "viewport"]
+            get k in inheritKeys {
+                when not has_key(ctxOpts, k) and has_key(self.options, k) {
+                    ctxOpts[k] = self.options[k]
+                }
+            }
+        }
+        ctx = BrowserContext(self, "", ctxOpts)
+        push(self._contexts, ctx)
+        give ctx
+    }
+
+    task newContext(options = nil) {
+        self._ensureConnected()
+        ctxOpts = {}
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            get k in keys(options) { ctxOpts[k] = options[k] }
+        }
+        # Inherit browser-level defaults unless the context overrides them.
+        when typeOf(self.options) == "dictionary" or typeOf(self.options) == "dict" {
+            inheritKeys = ["defaultTimeout", "defaultNavigationTimeout", "viewport"]
+            get k in inheritKeys {
+                when not has_key(ctxOpts, k) and has_key(self.options, k) {
+                    ctxOpts[k] = self.options[k]
+                }
+            }
+        }
+        params = {}
+        when has_key(ctxOpts, "proxyServer") and ctxOpts["proxyServer"] != nil {
+            params["proxyServer"] = str(ctxOpts["proxyServer"])
+        }
+        when has_key(ctxOpts, "proxyBypassList") and ctxOpts["proxyBypassList"] != nil {
+            params["proxyBypassList"] = str(ctxOpts["proxyBypassList"])
+        }
+        timeoutMs = browserTimeout(ctxOpts, floor(browserOpt(self.options, "defaultTimeout", 30000)))
+        res = await self.connection.command("Target.createBrowserContext", params, nil, timeoutMs)
+        cid = str(browserOpt(res, "browserContextId", ""))
+        when cid == "" {
+            throw BrowserError("Target.createBrowserContext did not return a browserContextId")
+        }
+        ctx = BrowserContext(self, cid, ctxOpts)
+        push(self._contexts, ctx)
+        give ctx
+    }
+
+    task newPage() {
+        ctx = await self.newContext()
+        give await ctx.newPage()
+    }
+
+    task contexts() {
+        give self._contexts
+    }
+
+    task pages() {
+        result = []
+        get ctx in self._contexts {
+            get p in ctx._pages {
+                when not p.isClosed() { push(result, p) }
+            }
+        }
+        give result
+    }
+
+    # Called by Page.close().
+    task _closePage(page) {
+        try {
+            ctx = page.context
+            when ctx != nil { ctx._removePage(page) }
+        } catch (e) { }
+        try {
+            when self.connection != nil {
+                await self.connection.command("Target.closeTarget", {"targetId": page.targetId}, nil, 3000)
+            }
+        } catch (e) { }
+        give nil
+    }
+
+    task _removeContext(ctx) {
+        kept = []
+        get c in self._contexts {
+            when c != ctx { push(kept, c) }
+        }
+        self._contexts = kept
+        give nil
+    }
+
+    task disconnect() {
+        when self._closed { give nil }
+        self._closed = true
+        try {
+            when self.connection != nil { self.connection.close() }
+        } catch (e) { }
+        give nil
+    }
+
+    task close() {
+        when self._closed { give nil }
+        self._closed = true
+        try {
+            when self.connection != nil {
+                await self.connection.command("Browser.close", {}, nil, 3000)
+            }
+        } catch (e) { }
+        try {
+            when self.connection != nil { self.connection.close() }
+        } catch (e2) { }
+        when self.launched and self.userDataDir != "" and self.temporaryProfile {
+            browserSleep(250)
+            browserRemoveDir(self.userDataDir)
+        }
+        give nil
+    }
+}
+
+export model BrowserContext {
+    init(browser, contextId, options = nil) {
+        self.browser = browser
+        self.contextId = str(contextId)
+        self.options = options
+        when typeOf(self.options) != "dictionary" and typeOf(self.options) != "dict" {
+            self.options = {}
+        }
+        self._pages = []
+        self._initScripts = []
+        self._closed = false
+    }
+
+    task _ensureOpen() {
+        when self._closed { throw BrowserError("BrowserContext is closed") }
+        self.browser._ensureConnected()
+        give nil
+    }
+
+    task _hasTarget(targetId) {
+        get p in self._pages {
+            when not p.isClosed() and p.targetId == targetId { give true }
+        }
+        give false
+    }
+
+    task _attachTarget(targetId, timeoutMs) {
+        att = await self.browser.connection.command("Target.attachToTarget", {"targetId": targetId, "flatten": true}, nil, timeoutMs)
+        sessionId = str(browserOpt(att, "sessionId", ""))
+        when sessionId == "" {
+            throw BrowserError("Target.attachToTarget returned no sessionId")
+        }
+        session = CdpSession(self.browser.connection, sessionId)
+
+        pageOpts = {}
+        when typeOf(self.options) == "dictionary" or typeOf(self.options) == "dict" {
+            get k in keys(self.options) { pageOpts[k] = self.options[k] }
+        }
+        page = await Page.create(self.browser, self, session, targetId, pageOpts)
+
+        get script in self._initScripts {
+            try {
+                await session.command("Page.addScriptToEvaluateOnNewDocument", {"source": str(script)}, page.defaultTimeout)
+            } catch (e) { }
+        }
+        push(self._pages, page)
+        give page
+    }
+
+    task newPage() {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(self.options, floor(browserOpt(self.browser.options, "defaultTimeout", 30000)))
+
+        # Optional: reuse the default context's existing page (Chrome starts
+        # with an initial about:blank tab) instead of opening a second tab.
+        when self.contextId == "" and browserOpt(self.options, "reuseFirstPage", false) == true {
+            try {
+                res = await self.browser.connection.command("Target.getTargets", {}, nil, timeoutMs)
+                infos = []
+                when (typeOf(res) == "dictionary" or typeOf(res) == "dict") and has_key(res, "targetInfos") {
+                    infos = res["targetInfos"]
+                }
+                get ti in infos {
+                    when str(browserOpt(ti, "type", "")) == "page" {
+                        tid = str(browserOpt(ti, "targetId", ""))
+                        cid = str(browserOpt(ti, "browserContextId", ""))
+                        when tid != "" and cid == "" and not (await self._hasTarget(tid)) {
+                            try {
+                                page = await self._attachTarget(tid, timeoutMs)
+                                give page
+                            } catch (eReuse) { }
+                        }
+                    }
+                }
+            } catch (eScan) { }
+        }
+
+        params = {"url": "about:blank"}
+        when self.contextId != "" { params["browserContextId"] = self.contextId }
+        res = await self.browser.connection.command("Target.createTarget", params, nil, timeoutMs)
+        targetId = str(browserOpt(res, "targetId", ""))
+        when targetId == "" {
+            throw BrowserError("Target.createTarget returned no targetId")
+        }
+        give await self._attachTarget(targetId, timeoutMs)
+    }
+
+    task pages() {
+        open = []
+        get p in self._pages {
+            when not p.isClosed() { push(open, p) }
+        }
+        give open
+    }
+
+    task _removePage(page) {
+        kept = []
+        get p in self._pages {
+            when p != page { push(kept, p) }
+        }
+        self._pages = kept
+        give nil
+    }
+
+    task grantPermissions(permissions, origin = "") {
+        self._ensureOpen()
+        params = {"permissions": permissions}
+        when str(origin) != "" { params["origin"] = str(origin) }
+        when self.contextId != "" { params["browserContextId"] = self.contextId }
+        await self.browser.connection.command("Browser.grantPermissions", params, nil, floor(browserOpt(self.options, "defaultTimeout", 30000)))
+        give nil
+    }
+
+    task addInitScript(script) {
+        self._ensureOpen()
+        src = str(script)
+        push(self._initScripts, src)
+        get p in self._pages {
+            when not p.isClosed() {
+                try {
+                    await p.session.command("Page.addScriptToEvaluateOnNewDocument", {"source": src}, p.defaultTimeout)
+                } catch (e) { }
+            }
+        }
+        give self
+    }
+
+    task setDefaultTimeout(ms) {
+        self.options["defaultTimeout"] = floor(ms)
+        get p in self._pages { p.defaultTimeout = floor(ms) }
+        give self
+    }
+
+    task setDefaultNavigationTimeout(ms) {
+        self.options["defaultNavigationTimeout"] = floor(ms)
+        get p in self._pages { p.defaultNavigationTimeout = floor(ms) }
+        give self
+    }
+
+    task cookies(timeout = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(timeout, floor(browserOpt(self.options, "defaultTimeout", 30000)))
+        params = {}
+        when self.contextId != "" { params["browserContextId"] = self.contextId }
+        res = await self.browser.connection.command("Storage.getCookies", params, nil, timeoutMs)
+        when typeOf(res) == "dictionary" or typeOf(res) == "dict" {
+            when has_key(res, "cookies") { give res["cookies"] }
+        }
+        give []
+    }
+
+    task setCookie(cookie, timeout = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(timeout, floor(browserOpt(self.options, "defaultTimeout", 30000)))
+        params = {"cookies": [cookie]}
+        when self.contextId != "" { params["browserContextId"] = self.contextId }
+        await self.browser.connection.command("Storage.setCookies", params, nil, timeoutMs)
+        give nil
+    }
+
+    task clearCookies(timeout = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(timeout, floor(browserOpt(self.options, "defaultTimeout", 30000)))
+        params = {}
+        when self.contextId != "" { params["browserContextId"] = self.contextId }
+        await self.browser.connection.command("Storage.clearCookies", params, nil, timeoutMs)
+        give nil
+    }
+
+    task close() {
+        when self._closed { give nil }
+        self._closed = true
+        get p in self._pages {
+            try { await p.close() } catch (e) { }
+        }
+        self._pages = []
+        try {
+            when self.contextId != "" and self.browser.connection != nil and self.browser.isConnected() {
+                await self.browser.connection.command("Target.disposeBrowserContext", {"browserContextId": self.contextId}, nil, 3000)
+            }
+        } catch (e) { }
+        try { self.browser._removeContext(self) } catch (e) { }
+        give nil
+    }
+}

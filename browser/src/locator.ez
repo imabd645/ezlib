@@ -1,0 +1,297 @@
+# ============================================================================
+# browser/src/locator.ez — Lazy, auto-waiting element locator
+# ============================================================================
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+
+export model Locator {
+    init(page, selector, index = 0) {
+        self.page = page
+        self.selector = str(selector)
+        self.index = floor(index)
+    }
+
+    task toString() {
+        give "Locator(" + self.selector + "[" + str(self.index) + "])"
+    }
+
+    task first() { give Locator(self.page, self.selector, 0) }
+    task last() { give Locator(self.page, self.selector, -1) }
+    task nth(index) { give Locator(self.page, self.selector, floor(index)) }
+
+    task count() {
+        self.page._ensureOpen()
+        give await self.page._selectorCount(self.selector)
+    }
+
+    task _handle(options, state) {
+        timeout = browserTimeout(options, self.page.defaultTimeout)
+        give await self.page._locatorHandle(self.selector, self.index, state, timeout)
+    }
+
+    task click(options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.click(options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task dblclick(options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.dblclick(options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task hover(options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.hover(options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task fill(value, options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.fill(value, options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task type(text, options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.type(text, options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task press(key, options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.press(key, options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task check(options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.check(options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task uncheck(options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            await h.uncheck(options)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task selectOption(values, options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            r = await h.selectOption(values, options)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task textContent(timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            r = await h.textContent(timeout)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task innerText(timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            r = await h.innerText(timeout)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task innerHTML(timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            r = await h.innerHTML(timeout)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task inputValue(timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            r = await h.inputValue(timeout)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task getAttribute(name, timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            r = await h.getAttribute(name, timeout)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task isVisible() {
+        self.page._ensureOpen()
+        info = await self.page._selectorInfoAt(self.selector, self.index)
+        give info["visible"]
+    }
+
+    task isChecked() {
+        h = await self._handle(nil, "attached")
+        try {
+            r = await h.isChecked()
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task isEnabled() {
+        h = await self._handle(nil, "attached")
+        try {
+            r = await h.isEnabled()
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task boundingBox() {
+        h = await self._handle(nil, "attached")
+        try {
+            r = await h.boundingBox()
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task allTextContents() {
+        self.page._ensureOpen()
+        give await self.page._allTextContents(self.selector)
+    }
+
+    task waitFor(options = nil) {
+        timeout = browserTimeout(options, self.page.defaultTimeout)
+        state = str(browserOpt(options, "state", "visible"))
+        h = await self.page._locatorHandle(self.selector, self.index, state, timeout)
+        when h != nil { h.dispose() }
+        give self
+    }
+
+    task elementHandle(timeout = nil) {
+        timeoutMs = browserTimeout(timeout, self.page.defaultTimeout)
+        h = await self.page._locatorHandle(self.selector, self.index, "attached", timeoutMs)
+        give h
+    }
+
+    task setInputFiles(files, timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            await h.setInputFiles(files)
+            h.dispose()
+            give nil
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task evaluate(fnSource, arg = nil, timeout = nil) {
+        h = await self._handle(timeout, "attached")
+        try {
+            r = await h.evaluate(fnSource, arg, timeout)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+
+    task screenshot(options = nil) {
+        h = await self._handle(options, "visible")
+        try {
+            r = await h.screenshot(options)
+            h.dispose()
+            give r
+        } catch (e) {
+            try { h.dispose() } catch (ce) { }
+            throw e
+        }
+    }
+}

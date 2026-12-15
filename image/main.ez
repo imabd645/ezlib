@@ -1,0 +1,319 @@
+# ============================================================================
+# image/main.ez — pure-EZ image decoding and Y4M frame writing via GDI+ FFI
+# ============================================================================
+#
+# Uses the Windows GDI+ Flat API (gdiplus.dll) through EZ FFI. No Python, no
+# external tools and no third-party DLLs. GDI+ decodes PNG, JPEG, GIF, BMP and
+# TIFF and performs high-quality bicubic cover-crop/resize.
+#
+# Public API:
+#   Image.info(path) -> {"width": w, "height": h}
+#   Image.width(path) / Image.height(path) -> integer
+#   Image.toY4M(sourcePath, outPath, width = 406, height = 720, fps = 30) -> outPath
+# ============================================================================
+
+export model ImageError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "ImageError: " + str(self.message) }
+}
+
+__img_gdi = FFI.Library.load("gdiplus.dll")
+__img_fStartup = FFI.Library.getFunction(__img_gdi, "GdiplusStartup")
+__img_fShutdown = FFI.Library.getFunction(__img_gdi, "GdiplusShutdown")
+__img_fCreateFromFile = FFI.Library.getFunction(__img_gdi, "GdipCreateBitmapFromFile")
+__img_fGetWidth = FFI.Library.getFunction(__img_gdi, "GdipGetImageWidth")
+__img_fGetHeight = FFI.Library.getFunction(__img_gdi, "GdipGetImageHeight")
+__img_fDispose = FFI.Library.getFunction(__img_gdi, "GdipDisposeImage")
+__img_fFromScan0 = FFI.Library.getFunction(__img_gdi, "GdipCreateBitmapFromScan0")
+__img_fGetGraphics = FFI.Library.getFunction(__img_gdi, "GdipGetImageGraphicsContext")
+__img_fGraphicsClear = FFI.Library.getFunction(__img_gdi, "GdipGraphicsClear")
+__img_fSetInterp = FFI.Library.getFunction(__img_gdi, "GdipSetInterpolationMode")
+__img_fSetPixelOffset = FFI.Library.getFunction(__img_gdi, "GdipSetPixelOffsetMode")
+__img_fDrawRectRectI = FFI.Library.getFunction(__img_gdi, "GdipDrawImageRectRectI")
+__img_fFlush = FFI.Library.getFunction(__img_gdi, "GdipFlush")
+__img_fDeleteGraphics = FFI.Library.getFunction(__img_gdi, "GdipDeleteGraphics")
+
+task __img_zero(ptr, size) {
+    i = 0
+    while i < size {
+        FFI.Memory.writeByte(ptr, i, 0)
+        i = i + 1
+    }
+    give ptr
+}
+
+# Build a null-terminated UTF-16LE path buffer for GDI+ WCHAR* parameters.
+task __img_wide(path) {
+    s = str(path)
+    buf = FFI.Memory.alloc((len(s) + 2) * 2)
+    i = 0
+    while i < len(s) {
+        FFI.Memory.writeUInt16(buf, i * 2, ord(substr(s, i, 1)))
+        i = i + 1
+    }
+    FFI.Memory.writeUInt16(buf, i * 2, 0)
+    give buf
+}
+
+task __img_start() {
+    when __img_fStartup == 0 or __img_fCreateFromFile == 0 {
+        throw ImageError("gdiplus.dll is unavailable on this system")
+    }
+    token = FFI.Memory.alloc(8)
+    inp = FFI.Memory.alloc(24)
+    __img_zero(inp, 24)
+    FFI.Memory.writeUInt32(inp, 0, 1)
+    st = FFI.Call.call(__img_fStartup, "i32", token, inp, 0)
+    FFI.Memory.free(inp)
+    when st != 0 {
+        FFI.Memory.free(token)
+        throw ImageError("GdiplusStartup failed (status " + str(st) + ")")
+    }
+    tok = FFI.Memory.readUInt64(token, 0)
+    FFI.Memory.free(token)
+    give tok
+}
+
+task __img_ok(status, what) {
+    when status != 0 {
+        throw ImageError("GDI+ " + str(what) + " failed (status " + str(status) + ")")
+    }
+    give nil
+}
+
+task __img_load(path) {
+    wide = __img_wide(path)
+    pp = FFI.Memory.alloc(8)
+    FFI.Memory.writeUInt64(pp, 0, 0)
+    st = FFI.Call.call(__img_fCreateFromFile, "i32", wide, pp)
+    FFI.Memory.free(wide)
+    when st != 0 {
+        FFI.Memory.free(pp)
+        throw ImageError("could not decode image '" + str(path) + "' (GDI+ status " + str(st) + ")")
+    }
+    bmp = FFI.Memory.readUInt64(pp, 0)
+    FFI.Memory.free(pp)
+    wp = FFI.Memory.alloc(4)
+    hp = FFI.Memory.alloc(4)
+    stw = FFI.Call.call(__img_fGetWidth, "i32", bmp, wp)
+    sth = FFI.Call.call(__img_fGetHeight, "i32", bmp, hp)
+    w = FFI.Memory.readUInt32(wp, 0)
+    h = FFI.Memory.readUInt32(hp, 0)
+    FFI.Memory.free(wp)
+    FFI.Memory.free(hp)
+    when stw != 0 or sth != 0 or w <= 0 or h <= 0 {
+        FFI.Call.call(__img_fDispose, "i32", bmp)
+        throw ImageError("could not read image dimensions for '" + str(path) + "'")
+    }
+    give {"bmp": bmp, "width": w, "height": h}
+}
+
+task __img_clamp(v) {
+    n = floor(v)
+    when n < 0 { n = 0 }
+    when n > 255 { n = 255 }
+    give n
+}
+
+task __img_luma(p) {
+    r = (p >> 16) & 255
+    g = (p >> 8) & 255
+    b = p & 255
+    give __img_clamp(0.299 * r + 0.587 * g + 0.114 * b + 0.5)
+}
+
+export model Image {
+    static task available() {
+        give __img_fStartup != 0 and __img_fCreateFromFile != 0
+    }
+
+    static task info(path) {
+        tok = __img_start()
+        info = nil
+        try {
+            info = __img_load(path)
+        } catch (e) {
+            FFI.Call.call(__img_fShutdown, "void", tok)
+            throw e
+        }
+        result = {"width": info["width"], "height": info["height"]}
+        FFI.Call.call(__img_fDispose, "i32", info["bmp"])
+        FFI.Call.call(__img_fShutdown, "void", tok)
+        give result
+    }
+
+    static task width(path) {
+        info = await Image.info(path)
+        give info["width"]
+    }
+
+    static task height(path) {
+        info = await Image.info(path)
+        give info["height"]
+    }
+
+    # Decode sourcePath, cover-crop + bicubic resize to width x height, flatten
+    # alpha over white, convert RGB -> YCbCr 4:2:0 and write a one-frame Y4M file.
+    static task toY4M(sourcePath, outPath, width = 406, height = 720, fps = 30) {
+        W = floor(width)
+        H = floor(height)
+        when W <= 0 or H <= 0 or (W % 2) != 0 or (H % 2) != 0 {
+            throw ImageError("Y4M width and height must be positive even numbers")
+        }
+        when __img_fDrawRectRectI == 0 or __img_fFromScan0 == 0 or __img_fGetGraphics == 0 {
+            throw ImageError("gdiplus.dll is missing required flat-API functions")
+        }
+        tok = __img_start()
+        srcBmp = 0
+        dstBmp = 0
+        gfx = 0
+        scan0 = 0
+        try {
+            si = __img_load(sourcePath)
+            srcBmp = si["bmp"]
+            sw = si["width"]
+            sh = si["height"]
+
+            stride = W * 4
+            scan0 = FFI.Memory.alloc(stride * H)
+            pBmp = FFI.Memory.alloc(8)
+            FFI.Memory.writeUInt64(pBmp, 0, 0)
+            # PixelFormat32bppARGB = 0x26200A
+            st = FFI.Call.call(__img_fFromScan0, "i32", W, H, stride, 2498570, scan0, pBmp)
+            when st != 0 {
+                FFI.Memory.free(pBmp)
+                throw ImageError("GDI+ GdipCreateBitmapFromScan0 failed (status " + str(st) + ")")
+            }
+            dstBmp = FFI.Memory.readUInt64(pBmp, 0)
+            FFI.Memory.free(pBmp)
+
+            pGfx = FFI.Memory.alloc(8)
+            FFI.Memory.writeUInt64(pGfx, 0, 0)
+            st = FFI.Call.call(__img_fGetGraphics, "i32", dstBmp, pGfx)
+            when st != 0 {
+                FFI.Memory.free(pGfx)
+                throw ImageError("GDI+ GdipGetImageGraphicsContext failed (status " + str(st) + ")")
+            }
+            gfx = FFI.Memory.readUInt64(pGfx, 0)
+            FFI.Memory.free(pGfx)
+
+            # White opaque background so transparent PNG/GIF pixels are flattened.
+            FFI.Call.call(__img_fGraphicsClear, "i32", gfx, 4294967295)
+            # InterpolationModeHighQualityBicubic = 7; PixelOffsetModeHighQuality = 2
+            FFI.Call.call(__img_fSetInterp, "i32", gfx, 7)
+            FFI.Call.call(__img_fSetPixelOffset, "i32", gfx, 2)
+
+            # Cover-crop: scale to fill WxH preserving aspect, centre-crop overflow.
+            srcX = 0
+            srcY = 0
+            srcW = sw
+            srcH = sh
+            when sw * H > W * sh {
+                # Source is wider than target: crop its width.
+                cropW = floor(sh * W / H)
+                when cropW < 1 { cropW = 1 }
+                when cropW > sw { cropW = sw }
+                srcW = cropW
+                srcH = sh
+                srcX = floor((sw - cropW) / 2)
+                srcY = 0
+            } other {
+                # Source is taller than target: crop its height.
+                cropH = floor(sw * H / W)
+                when cropH < 1 { cropH = 1 }
+                when cropH > sh { cropH = sh }
+                srcW = sw
+                srcH = cropH
+                srcX = 0
+                srcY = floor((sh - cropH) / 2)
+            }
+            # DrawImageRectRectI(graphics, image, dstx,dsty,dstw,dsth,
+            #                    srcx,srcy,srcw,srch, srcUnit=Pixel(2),
+            #                    imageAttributes=0, callback=0, callbackData=0)
+            st = FFI.Call.call(__img_fDrawRectRectI, "i32", gfx, srcBmp, 0, 0, W, H, srcX, srcY, srcW, srcH, 2, 0, 0, 0)
+            when st != 0 {
+                throw ImageError("GDI+ GdipDrawImageRectRectI failed (status " + str(st) + ")")
+            }
+            # FlushIntentionSync = 1
+            FFI.Call.call(__img_fFlush, "i32", gfx, 1)
+
+            # Convert BGRA pixels to planar YCbCr 4:2:0.
+            cw = W / 2
+            ch = H / 2
+            yPlane = []
+            cbPlane = []
+            crPlane = []
+            by = 0
+            while by < H {
+                rowTop = []
+                rowBot = []
+                bx = 0
+                while bx < W {
+                    o0 = (by * W + bx) * 4
+                    o1 = o0 + 4
+                    o2 = o0 + stride
+                    o3 = o2 + 4
+                    p0 = FFI.Memory.readUInt32(scan0, o0)
+                    p1 = FFI.Memory.readUInt32(scan0, o1)
+                    p2 = FFI.Memory.readUInt32(scan0, o2)
+                    p3 = FFI.Memory.readUInt32(scan0, o3)
+                    push(rowTop, __img_luma(p0))
+                    push(rowTop, __img_luma(p1))
+                    push(rowBot, __img_luma(p2))
+                    push(rowBot, __img_luma(p3))
+
+                    r0 = (p0 >> 16) & 255
+                    g0 = (p0 >> 8) & 255
+                    b0 = p0 & 255
+                    r1 = (p1 >> 16) & 255
+                    g1 = (p1 >> 8) & 255
+                    b1 = p1 & 255
+                    r2 = (p2 >> 16) & 255
+                    g2 = (p2 >> 8) & 255
+                    b2 = p2 & 255
+                    r3 = (p3 >> 16) & 255
+                    g3 = (p3 >> 8) & 255
+                    b3 = p3 & 255
+                    ar = (r0 + r1 + r2 + r3) / 4.0
+                    ag = (g0 + g1 + g2 + g3) / 4.0
+                    ab = (b0 + b1 + b2 + b3) / 4.0
+                    cb = __img_clamp(-0.168736 * ar - 0.331264 * ag + 0.5 * ab + 128.5)
+                    cr = __img_clamp(0.5 * ar - 0.418688 * ag - 0.081312 * ab + 128.5)
+                    push(cbPlane, cb)
+                    push(crPlane, cr)
+                    bx = bx + 2
+                }
+                get yv in rowTop { push(yPlane, yv) }
+                get yv in rowBot { push(yPlane, yv) }
+                by = by + 2
+            }
+
+            hdr = "YUV4MPEG2 W" + str(W) + " H" + str(H) + " F" + str(floor(fps)) + ":1 Ip A1:1 C420jpeg" + chr(10) + "FRAME" + chr(10)
+            f = File(str(outPath), "wb")
+            f.write(hdr)
+            f.write(bytesToString(yPlane))
+            f.write(bytesToString(cbPlane))
+            f.write(bytesToString(crPlane))
+            f.flush()
+            f.close()
+            give str(outPath)
+        } catch (e) {
+            when gfx != 0 { try { FFI.Call.call(__img_fDeleteGraphics, "i32", gfx) } catch (eg) { } }
+            when dstBmp != 0 { try { FFI.Call.call(__img_fDispose, "i32", dstBmp) } catch (eb) { } }
+            when srcBmp != 0 { try { FFI.Call.call(__img_fDispose, "i32", srcBmp) } catch (es) { } }
+            when scan0 != 0 { try { FFI.Memory.free(scan0) } catch (em) { } }
+            try { FFI.Call.call(__img_fShutdown, "void", tok) } catch (esh) { }
+            throw e
+        }
+        FFI.Call.call(__img_fDeleteGraphics, "i32", gfx)
+        FFI.Call.call(__img_fDispose, "i32", dstBmp)
+        FFI.Call.call(__img_fDispose, "i32", srcBmp)
+        FFI.Memory.free(scan0)
+        FFI.Call.call(__img_fShutdown, "void", tok)
+        give str(outPath)
+    }
+}

@@ -1,0 +1,7 @@
+use "process"
+
+res = await Process.run("echo hello from EZ")
+out res["stdout"]
+when not res["ok"] {
+    out "exit " + str(res["exitCode"]) + ": " + res["stderr"]
+}

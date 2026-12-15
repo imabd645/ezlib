@@ -1,0 +1,6 @@
+use "process"
+
+cmd = Startup.commandFor("C:/Windows/System32/notepad.exe", [])
+await Startup.add("EZ Notepad Example", cmd, {"scope": "user"})
+out to_json(await Startup.list())
+await Startup.remove("EZ Notepad Example")

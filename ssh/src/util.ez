@@ -1,0 +1,132 @@
+# ============================================================================
+# ssh/src/util.ez — OpenSSH discovery, command execution, temp files
+# Uses ezlib env/fs packages instead of raw FFI.
+# ============================================================================
+
+use "env" as env
+use "fs" as fs
+use "ssh/src/errors.ez"
+
+export task sshOpt(options, key, fallback = nil) {
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        when has_key(options, key) and options[key] != nil { give options[key] }
+    }
+    give fallback
+}
+
+export task sshCopyDict(options) {
+    d = {}
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        get k in keys(options) { d[k] = options[k] }
+    }
+    give d
+}
+
+export task sshJoin(pathA, pathB) {
+    a = replace(str(pathA), "\\", "/")
+    b = replace(str(pathB), "\\", "/")
+    while endsWith(a, "/") and len(a) > 1 { a = substr(a, 0, len(a) - 1) }
+    while startsWith(b, "/") { b = substr(b, 1, len(b) - 1) }
+    when a == "" { give b }
+    when b == "" { give a }
+    give a + "/" + b
+}
+
+# Quote a Windows command-line argument for cmd.exe when needed.
+export task sshQuoteArg(value) {
+    s = str(value)
+    when s == "" { give "\"\"" }
+    safeChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:/\\=@,+"
+    needsQuote = false
+    i = 0
+    while i < len(s) {
+        when indexOf(safeChars, substr(s, i, 1)) == -1 { needsQuote = true }
+        i = i + 1
+    }
+    when not needsQuote { give s }
+    t = replace(s, "\"", "\\\"")
+    give "\"" + t + "\""
+}
+
+export task sshWindowsOpenSSHDir() {
+    give "C:/Windows/System32/OpenSSH"
+}
+
+# Resolve a binary name: explicit option > default Windows OpenSSH path > PATH.
+export task sshResolveBinary(options, kind) {
+    optKey = kind + "Path"
+    explicit = sshOpt(options, optKey, nil)
+    when typeOf(explicit) == "string" and explicit != "" { give explicit }
+
+    winDefault = sshJoin(sshWindowsOpenSSHDir(), kind + ".exe")
+    sshPath = sshOpt(options, "sshPath", nil)
+    when typeOf(sshPath) == "string" and sshPath != "" and kind != "ssh" {
+        d = fs.dirname(replace(sshPath, "\\", "/"))
+        sibling = sshJoin(d, kind + ".exe")
+        when fs.exists(sibling) { give sibling }
+    }
+    when fs.exists(winDefault) { give winDefault }
+    give kind
+}
+
+export task sshExecutableExists(path) {
+    p = str(path)
+    when p == "" { give false }
+    when fs.exists(p) { give true }
+    rc = system("where " + sshQuoteArg(p) + " >NUL 2>&1")
+    give rc == 0
+}
+
+export task sshNewTempDir() {
+    base = str(env.sys("TEMP", ""))
+    when base == "" { base = str(env.sys("TMP", "")) }
+    when base == "" { base = replace(__process_cwd(), "\\", "/") }
+    dir = sshJoin(base, "ez_ssh_" + str(__process_pid()) + "_" + str(floor(clock() * 1000000)))
+    fs.mkdirAll(dir)
+    give dir
+}
+
+export task sshCleanupDir(dir) {
+    try { fs.removeAll(str(dir)) } catch (e) { }
+    give nil
+}
+
+export task sshReadFileSafe(path) {
+    try {
+        when fs.exists(str(path)) { give readFile(str(path)) }
+    } catch (e) { }
+    give ""
+}
+
+export task sshWriteFileSafe(path, content) {
+    try {
+        writeFile(str(path), str(content))
+        give true
+    } catch (e) {
+        give false
+    }
+}
+
+# Run an executable with arguments via cmd.exe, capturing stdout/stderr/exit code.
+# Output/errors are stored in tempDir; caller cleans tempDir.
+export task sshRunCapture(exePath, args, tempDir, tag = "cmd", stdinPath = "") {
+    outPath = sshJoin(tempDir, tag + "_out.txt")
+    errPath = sshJoin(tempDir, tag + "_err.txt")
+    cmd = "call " + sshQuoteArg(exePath)
+    get a in args {
+        cmd = cmd + " " + sshQuoteArg(a)
+    }
+    when str(stdinPath) != "" {
+        cmd = cmd + " < " + sshQuoteArg(stdinPath)
+    }
+    cmd = cmd + " > " + sshQuoteArg(outPath) + " 2> " + sshQuoteArg(errPath)
+    rc = system(cmd)
+    stdout = sshReadFileSafe(outPath)
+    stderr = sshReadFileSafe(errPath)
+    give {
+        "exitCode": floor(rc),
+        "stdout": stdout,
+        "stderr": stderr,
+        "ok": floor(rc) == 0
+    }
+}

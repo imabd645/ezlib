@@ -14,13 +14,13 @@ export model PerfController {
     }
 
     task now() {
-        give now()
+        give clock()
     }
 
     task time(fn) {
-        start = now()
+        start = self.now()
         fn()
-        elapsed = now() - start
+        elapsed = self.now() - start
         give elapsed
     }
 }

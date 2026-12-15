@@ -1,0 +1,959 @@
+# ============================================================================
+# browser/src/page.ez — Page (CDP target session), DOM actions, navigation
+# ============================================================================
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+use "browser/src/js.ez"
+use "browser/src/cdp.ez"
+use "browser/src/dialog.ez"
+use "browser/src/input.ez"
+use "browser/src/element.ez"
+use "browser/src/locator.ez"
+
+export model Page {
+    init(browser, context, session, targetId, options = nil) {
+        self.browser = browser
+        self.context = context
+        self.session = session
+        self.targetId = str(targetId)
+        self.options = options
+        self.closed = false
+        self.defaultTimeout = floor(browserOpt(options, "defaultTimeout", 30000))
+        self.defaultNavigationTimeout = floor(browserOpt(options, "defaultNavigationTimeout", self.defaultTimeout))
+        self._handlers = {}
+        self._console = []
+        self._pageErrors = []
+        self._dialogs = []
+        self._dialogHandler = nil
+        self.dialogBehavior = "dismiss"
+        self._loadSerial = 0
+        self._domContentSerial = 0
+        self.viewportWidth = 1280
+        self.viewportHeight = 720
+        self.mouse = Mouse(self)
+        self.keyboard = Keyboard(self)
+    }
+
+    static task create(browser, context, session, targetId, options = nil) {
+        p = Page(browser, context, session, targetId, options)
+        await session.command("Page.enable")
+        await session.command("Runtime.enable")
+        # Network.enable is intentionally NOT enabled here: pages with live
+        # traffic (Snapchat Web, SPAs, streaming apps) emit a flood of network
+        # events that the interpreted CDP receive loop cannot keep up with,
+        # backing up the command queue. Callers enable Network only while they
+        # need response events (SnapUI does this around Send confirmation).
+        p._attachEvents()
+
+        vp = browserOpt(options, "viewport", "default")
+        when typeOf(vp) == "dictionary" or typeOf(vp) == "dict" {
+            w = 1280
+            h = 720
+            when has_key(vp, "width") { w = vp["width"] }
+            when has_key(vp, "height") { h = vp["height"] }
+            await p.setViewportSize(w, h)
+        } other when vp != false {
+            await p.setViewportSize(1280, 720)
+        }
+        give p
+    }
+
+    # ── Internal state ──────────────────────────────────────────────────────
+
+    task _ensureOpen() {
+        when self.closed {
+            throw TargetClosedError("Page is closed")
+        }
+        give nil
+    }
+
+    task isClosed() {
+        give self.closed
+    }
+
+    task setDefaultTimeout(ms) {
+        self.defaultTimeout = floor(ms)
+        give self
+    }
+
+    task setDefaultNavigationTimeout(ms) {
+        self.defaultNavigationTimeout = floor(ms)
+        give self
+    }
+
+    task _attachEvents() {
+        self.session.onImmediate("Page.javascriptDialogOpening", |params| {
+            self._onDialogEvent(params)
+        })
+        self.session.on("Page.javascriptDialogOpening", |params| {
+            self._emit("dialog", params)
+        })
+        self.session.on("Runtime.consoleAPICalled", |params| {
+            self._onConsole(params)
+        })
+        self.session.on("Runtime.exceptionThrown", |params| {
+            self._onException(params)
+        })
+        self.session.on("Page.loadEventFired", |params| {
+            self._loadSerial = self._loadSerial + 1
+            self._emit("load", params)
+        })
+        self.session.on("Page.domContentEventFired", |params| {
+            self._domContentSerial = self._domContentSerial + 1
+            self._emit("domcontentloaded", params)
+        })
+        self.session.on("Page.frameNavigated", |params| {
+            self._emit("framenavigated", params)
+        })
+        give nil
+    }
+
+    task _onDialogEvent(params) {
+        dialog = Dialog(self, params)
+        push(self._dialogs, dialog)
+        handler = self._dialogHandler
+        when typeOf(handler) != "nil" {
+            try {
+                res = handler(dialog)
+                when not dialog.isHandled() {
+                    rt = typeOf(res)
+                    when rt == "bool" {
+                        when res == true { dialog.accept() } other { dialog.dismiss() }
+                    } other when rt == "string" {
+                        dialog.accept(str(res))
+                    } other when rt == "dictionary" or rt == "dict" {
+                        accept = browserOpt(res, "accept", true)
+                        when accept == true or accept == 1 {
+                            pt = browserOpt(res, "promptText", nil)
+                            dialog.accept(pt)
+                        } other {
+                            dialog.dismiss()
+                        }
+                    }
+                }
+            } catch (e) {
+                when not dialog.isHandled() { dialog.dismiss() }
+            }
+        }
+        when not dialog.isHandled() {
+            when str(self.dialogBehavior) == "accept" {
+                dialog.accept()
+            } other {
+                dialog.dismiss()
+            }
+        }
+        give nil
+    }
+
+    task onDialog(handler) {
+        self._dialogHandler = handler
+        give handler
+    }
+
+    task _remoteDisplay(remote) {
+        when typeOf(remote) != "dictionary" and typeOf(remote) != "dict" { give str(remote) }
+        rt = str(browserOpt(remote, "type", ""))
+        when rt == "undefined" { give "undefined" }
+        when str(browserOpt(remote, "subtype", "")) == "null" { give "null" }
+        when has_key(remote, "value") { give str(remote["value"]) }
+        when has_key(remote, "unserializableValue") { give str(remote["unserializableValue"]) }
+        when has_key(remote, "description") { give str(remote["description"]) }
+        give rt
+    }
+
+    task _remoteValue(remote) {
+        when typeOf(remote) != "dictionary" and typeOf(remote) != "dict" { give remote }
+        rt = str(browserOpt(remote, "type", ""))
+        subtype = str(browserOpt(remote, "subtype", ""))
+        when rt == "undefined" { give nil }
+        when subtype == "null" { give nil }
+        when has_key(remote, "value") { give remote["value"] }
+        when has_key(remote, "unserializableValue") { give str(remote["unserializableValue"]) }
+        when has_key(remote, "description") { give str(remote["description"]) }
+        give nil
+    }
+
+    task _onConsole(params) {
+        text = ""
+        values = []
+        args = browserOpt(params, "args", [])
+        when typeOf(args) == "array" {
+            get remote in args {
+                piece = self._remoteDisplay(remote)
+                when text != "" { text = text + " " }
+                text = text + piece
+                push(values, self._remoteValue(remote))
+            }
+        }
+        entry = {
+            "type": str(browserOpt(params, "type", "log")),
+            "text": text,
+            "args": values
+        }
+        push(self._console, entry)
+        self._emit("console", entry)
+        give nil
+    }
+
+    task _onException(params) {
+        msg = "Uncaught JavaScript exception"
+        details = browserOpt(params, "exceptionDetails", nil)
+        when typeOf(details) == "dictionary" or typeOf(details) == "dict" {
+            ex = browserOpt(details, "exception", nil)
+            when typeOf(ex) == "dictionary" or typeOf(ex) == "dict" {
+                when has_key(ex, "description") and str(ex["description"]) != "" {
+                    msg = str(ex["description"])
+                } other when has_key(ex, "value") {
+                    msg = str(ex["value"])
+                }
+            } other when has_key(details, "text") {
+                msg = str(details["text"])
+            }
+        }
+        entry = {"message": msg}
+        push(self._pageErrors, entry)
+        self._emit("pageerror", entry)
+        give nil
+    }
+
+    task _emit(event, data) {
+        when not has_key(self._handlers, event) { give nil }
+        handlers = self._handlers[event]
+        get h in handlers {
+            try { h(data) } catch (e) { }
+        }
+        give nil
+    }
+
+    # Register an event listener. Friendly names: console, pageerror, dialog,
+    # load, domcontentloaded, framenavigated. Any other name is a raw CDP event
+    # method on this page's session.
+    task on(event, handler) {
+        ev = str(event)
+        when ev == "console" or ev == "pageerror" or ev == "dialog" or ev == "load" or ev == "domcontentloaded" or ev == "framenavigated" {
+            when not has_key(self._handlers, ev) { self._handlers[ev] = [] }
+            push(self._handlers[ev], handler)
+            give handler
+        }
+        self.session.on(ev, handler)
+        give handler
+    }
+
+    task consoleMessages() { give self._console }
+    task pageErrors() { give self._pageErrors }
+    task dialogs() { give self._dialogs }
+
+    # ── Remote evaluation ───────────────────────────────────────────────────
+
+    task _decodeResult(res, expression = "") {
+        when res == nil { give nil }
+        when typeOf(res) != "dictionary" and typeOf(res) != "dict" { give res }
+        when has_key(res, "exceptionDetails") {
+            details = res["exceptionDetails"]
+            msg = "JavaScript evaluation failed"
+            when typeOf(details) == "dictionary" or typeOf(details) == "dict" {
+                ex = browserOpt(details, "exception", nil)
+                when typeOf(ex) == "dictionary" or typeOf(ex) == "dict" {
+                    when has_key(ex, "description") and str(ex["description"]) != "" {
+                        msg = str(ex["description"])
+                    } other when has_key(ex, "value") {
+                        msg = str(ex["value"])
+                    }
+                } other when has_key(details, "text") {
+                    msg = str(details["text"])
+                }
+            }
+            throw EvaluationError(msg, str(expression))
+        }
+        ro = browserOpt(res, "result", nil)
+        give self._remoteValue(ro)
+    }
+
+    task _evalRaw(expression, timeoutMs = 30000, returnByValue = true, objectGroup = nil) {
+        self._ensureOpen()
+        params = {
+            "expression": str(expression),
+            "returnByValue": returnByValue,
+            "awaitPromise": true,
+            "userGesture": true
+        }
+        when objectGroup != nil { params["objectGroup"] = str(objectGroup) }
+        give await self.session.command("Runtime.evaluate", params, timeoutMs)
+    }
+
+    task evaluate(expression, timeoutOrOptions = nil) {
+        timeoutMs = browserTimeout(timeoutOrOptions, self.defaultTimeout)
+        res = await self._evalRaw(expression, timeoutMs, true, nil)
+        give self._decodeResult(res, str(expression))
+    }
+
+    task evaluateFunction(fnSource, arg = nil, timeoutOrOptions = nil) {
+        timeoutMs = browserTimeout(timeoutOrOptions, self.defaultTimeout)
+        expr = "(" + str(fnSource) + ")(" + browserJson(arg) + ")"
+        give await self.evaluate(expr, timeoutMs)
+    }
+
+    task _evalMaybeFunction(source, arg = nil, timeoutMs = 30000) {
+        src = trim(str(source))
+        isFn = startsWith(src, "function") or startsWith(src, "async ") or (startsWith(src, "(") and indexOf(src, "=>") != -1)
+        when isFn {
+            give await self.evaluateFunction(src, arg, timeoutMs)
+        }
+        give await self.evaluate(src, timeoutMs)
+    }
+
+    task _callOnObject(objectId, fnSource, args = nil, timeoutMs = 30000) {
+        self._ensureOpen()
+        params = {
+            "objectId": str(objectId),
+            "functionDeclaration": str(fnSource),
+            "returnByValue": true,
+            "awaitPromise": true,
+            "userGesture": true
+        }
+        when typeOf(args) == "array" and len(args) > 0 {
+            cdpArgs = []
+            get a in args { push(cdpArgs, {"value": a}) }
+            params["arguments"] = cdpArgs
+        }
+        res = await self.session.command("Runtime.callFunctionOn", params, timeoutMs)
+        give self._decodeResult(res, "Runtime.callFunctionOn")
+    }
+
+    task _helperExpr(body) {
+        give "(function() {\n" + browserJsHelpers() + "\n" + body + "\n})()"
+    }
+
+    # ── Selectors and element resolution ────────────────────────────────────
+
+    task _selectorCount(selector, timeoutMs = nil) {
+        timeout = timeoutMs
+        when timeout == nil { timeout = self.defaultTimeout }
+        expr = self._helperExpr("var els = ezQuery(" + browserJson(str(selector)) + "); return els.length;")
+        v = await self.evaluate(expr, timeout)
+        when typeOf(v) == "integer" or typeOf(v) == "float" or typeOf(v) == "number" { give floor(v) }
+        give 0
+    }
+
+    task _selectorInfoAt(selector, index = 0) {
+        body = "var els = ezQuery(" + browserJson(str(selector)) + "); var idx = " + str(floor(index)) + "; if (idx < 0) { idx = els.length + idx; } var el = els[idx] || null; return {count: els.length, exists: el !== null, visible: !!(el && ezVisible(el))};"
+        v = await self.evaluate(self._helperExpr(body), self.defaultTimeout)
+        when typeOf(v) != "dictionary" and typeOf(v) != "dict" {
+            give {"count": 0, "exists": false, "visible": false}
+        }
+        give v
+    }
+
+    task _allTextContents(selector) {
+        body = "var els = ezQuery(" + browserJson(str(selector)) + "); var out = []; for (var i = 0; i < els.length; i++) { out.push(els[i].textContent); } return out;"
+        v = await self.evaluate(self._helperExpr(body), self.defaultTimeout)
+        when typeOf(v) == "array" { give v }
+        give []
+    }
+
+    task _elementObjectId(selector, index = 0, timeoutMs = 30000) {
+        self._ensureOpen()
+        body = "return ezFind(" + browserJson(str(selector)) + ", " + str(floor(index)) + ");"
+        res = await self._evalRaw(self._helperExpr(body), timeoutMs, false, "ez-browser")
+        when has_key(res, "exceptionDetails") {
+            self._decodeResult(res, str(selector))
+        }
+        ro = browserOpt(res, "result", nil)
+        when typeOf(ro) != "dictionary" and typeOf(ro) != "dict" {
+            throw ElementNotFoundError("Element not found: " + str(selector), str(selector))
+        }
+        when str(browserOpt(ro, "subtype", "")) == "null" {
+            throw ElementNotFoundError("Element not found: " + str(selector), str(selector))
+        }
+        when has_key(ro, "objectId") {
+            give str(ro["objectId"])
+        }
+        throw ElementNotFoundError("Element not found: " + str(selector), str(selector))
+    }
+
+    # Wait until selector[index] reaches state ("attached", "visible",
+    # "hidden", "detached"). Returns an ElementHandle for attached/visible and
+    # nil for hidden/detached.
+    task _locatorHandle(selector, index = 0, state = "visible", timeoutMs = 30000) {
+        self._ensureOpen()
+        target = str(state)
+        start = clock()
+        while true {
+            info = nil
+            try {
+                info = await self._selectorInfoAt(selector, index)
+            } catch (e) {
+                info = nil
+            }
+            when info != nil {
+                exists = info["exists"] == true
+                visible = info["visible"] == true
+                ok = false
+                when target == "attached" { ok = exists }
+                other when target == "visible" { ok = visible }
+                other when target == "detached" { ok = not exists }
+                other when target == "hidden" { ok = (not exists) or (not visible) }
+                other { throw BrowserError("Unknown wait state: " + target) }
+                when ok {
+                    when target == "hidden" or target == "detached" { give nil }
+                    remaining = timeoutMs
+                    when timeoutMs > 0 {
+                        remaining = timeoutMs - (clock() - start)
+                        when remaining <= 0 { remaining = 1 }
+                    }
+                    try {
+                        oid = await self._elementObjectId(selector, index, remaining)
+                        give ElementHandle(self, oid, str(selector))
+                    } catch (ElementNotFoundError ef) {
+                        # Element vanished between check and handle; retry.
+                    }
+                }
+            }
+            when timeoutMs > 0 and (clock() - start) >= timeoutMs {
+                throw BrowserTimeoutError("Timed out after " + str(timeoutMs) + " ms waiting for " + str(selector) + " to be " + target, timeoutMs, "waitForSelector")
+            }
+            browserSleep(20)
+        }
+    }
+
+    task _locatorHandleWithDefault(selector, index = 0, state = "visible", timeoutOrOptions = nil) {
+        t = browserTimeout(timeoutOrOptions, self.defaultTimeout)
+        give await self._locatorHandle(selector, index, state, t)
+    }
+
+    # ── DOM actions on an objectId ──────────────────────────────────────────
+
+    task _centerOf(objectId, selector, timeoutMs = 30000) {
+        fn = "function() { this.scrollIntoView({block: 'center', inline: 'center'}); var r = this.getBoundingClientRect(); return {x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height}; }"
+        box = await self._callOnObject(objectId, fn, nil, timeoutMs)
+        when typeOf(box) != "dictionary" and typeOf(box) != "dict" {
+            throw ElementNotFoundError("Element is not visible (" + str(selector) + ")", str(selector))
+        }
+        give {"x": box["x"], "y": box["y"], "width": box["width"], "height": box["height"]}
+    }
+
+    task _clickObject(objectId, selector, options = nil) {
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        force = browserOpt(options, "force", false) == true
+        when force {
+            fn = "function() { this.scrollIntoView({block: 'center', inline: 'center'}); if (typeof this.click === 'function') { this.click(); } else { this.dispatchEvent(new MouseEvent('click', {bubbles: true})); } return true; }"
+            await self._callOnObject(objectId, fn, nil, timeoutMs)
+            give nil
+        }
+        box = await self._centerOf(objectId, selector, timeoutMs)
+        when box["width"] <= 0 or box["height"] <= 0 {
+            throw ElementNotFoundError("Element is not visible (" + str(selector) + ")", str(selector))
+        }
+        button = str(browserOpt(options, "button", "left"))
+        clickCount = floor(browserOpt(options, "clickCount", 1))
+        delay = floor(browserOpt(options, "delay", 0))
+        await self.mouse.click(box["x"], box["y"], {"button": button, "clickCount": clickCount, "delay": delay})
+        give nil
+    }
+
+    task _dblclickObject(objectId, selector, options = nil) {
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        force = browserOpt(options, "force", false) == true
+        when force {
+            fn = "function() { this.dispatchEvent(new MouseEvent('dblclick', {bubbles: true})); return true; }"
+            await self._callOnObject(objectId, fn, nil, timeoutMs)
+            give nil
+        }
+        box = await self._centerOf(objectId, selector, timeoutMs)
+        when box["width"] <= 0 or box["height"] <= 0 {
+            throw ElementNotFoundError("Element is not visible (" + str(selector) + ")", str(selector))
+        }
+        button = str(browserOpt(options, "button", "left"))
+        await self.mouse.dblclick(box["x"], box["y"], {"button": button})
+        give nil
+    }
+
+    task _hoverObject(objectId, selector, options = nil) {
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        box = await self._centerOf(objectId, selector, timeoutMs)
+        when box["width"] <= 0 or box["height"] <= 0 {
+            throw ElementNotFoundError("Element is not visible (" + str(selector) + ")", str(selector))
+        }
+        await self.mouse.move(box["x"], box["y"], timeoutMs)
+        give nil
+    }
+
+    # ── Page-level convenience actions ─────────────────────────────────────
+
+    task locator(selector) {
+        give Locator(self, str(selector))
+    }
+
+    task click(selector, options = nil) {
+        give await self.locator(selector).click(options)
+    }
+
+    task dblclick(selector, options = nil) {
+        give await self.locator(selector).dblclick(options)
+    }
+
+    task hover(selector, options = nil) {
+        give await self.locator(selector).hover(options)
+    }
+
+    task fill(selector, value, options = nil) {
+        give await self.locator(selector).fill(value, options)
+    }
+
+    task type(selector, text, options = nil) {
+        give await self.locator(selector).type(text, options)
+    }
+
+    task press(selector, key, options = nil) {
+        give await self.locator(selector).press(key, options)
+    }
+
+    task check(selector, options = nil) {
+        give await self.locator(selector).check(options)
+    }
+
+    task uncheck(selector, options = nil) {
+        give await self.locator(selector).uncheck(options)
+    }
+
+    task selectOption(selector, values, options = nil) {
+        give await self.locator(selector).selectOption(values, options)
+    }
+
+    task textContent(selector, timeout = nil) {
+        give await self.locator(selector).textContent(timeout)
+    }
+
+    task innerText(selector, timeout = nil) {
+        give await self.locator(selector).innerText(timeout)
+    }
+
+    task innerHTML(selector, timeout = nil) {
+        give await self.locator(selector).innerHTML(timeout)
+    }
+
+    task inputValue(selector, timeout = nil) {
+        give await self.locator(selector).inputValue(timeout)
+    }
+
+    task getAttribute(selector, name, timeout = nil) {
+        give await self.locator(selector).getAttribute(name, timeout)
+    }
+
+    task setInputFiles(selector, files, timeout = nil) {
+        give await self.locator(selector).setInputFiles(files, timeout)
+    }
+
+    task waitForSelector(selector, options = nil) {
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        state = str(browserOpt(options, "state", "visible"))
+        h = await self._locatorHandle(selector, 0, state, timeoutMs)
+        give h
+    }
+
+    # Immediate selector shorthand returning an ElementHandle or nil.
+    task dollar(selector, timeout = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(timeout, self.defaultTimeout)
+        try {
+            oid = await self._elementObjectId(selector, 0, timeoutMs)
+            give ElementHandle(self, oid, str(selector))
+        } catch (e) {
+            give nil
+        }
+    }
+
+    # ── Navigation ──────────────────────────────────────────────────────────
+
+    # Read queued CDP frames without touching the page's JavaScript. A
+    # browser-process command always answers even while a navigation is
+    # replacing the renderer's execution context (Runtime.evaluate can be lost
+    # if sent at that exact moment, hanging the connection).
+    task _pumpEvents() {
+        try {
+            await self.session.connection.command("Browser.getVersion", {}, nil, 1500)
+        } catch (e) { }
+        give nil
+    }
+
+    task _waitForLoadAfter(beforeLoad, waitUntil, timeoutMs) {
+        mode = str(waitUntil)
+        start = clock()
+        when mode == "commit" { give nil }
+        while true {
+            await self._pumpEvents()
+            gotLoad = self._loadSerial > beforeLoad
+            gotDom = self._domContentSerial > beforeLoad
+            when mode == "domcontentloaded" {
+                when gotDom or gotLoad {
+                    give nil
+                }
+            } other {
+                when gotLoad {
+                    when mode == "networkidle" { browserSleep(500) }
+                    give nil
+                }
+            }
+            when timeoutMs > 0 and (clock() - start) >= timeoutMs {
+                throw BrowserTimeoutError("Timed out after " + str(timeoutMs) + " ms waiting for " + mode + " after navigation", timeoutMs, "navigation")
+            }
+            browserSleep(25)
+        }
+    }
+
+    task _waitReadyState(timeoutMs, needComplete = true) {
+        start = clock()
+        while true {
+            got = nil
+            try {
+                got = await self.evaluate("document.readyState", 5000)
+            } catch (e) {
+                got = nil
+            }
+            when needComplete {
+                when got == "complete" { give nil }
+            } other {
+                when got == "interactive" or got == "complete" { give nil }
+            }
+            when timeoutMs > 0 and (clock() - start) >= timeoutMs {
+                throw BrowserTimeoutError("Timed out after " + str(timeoutMs) + " ms waiting for page load", timeoutMs, "waitForLoadState")
+            }
+            browserSleep(25)
+        }
+    }
+
+    task goto(url, options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultNavigationTimeout)
+        waitUntil = str(browserOpt(options, "waitUntil", "load"))
+        before = self._loadSerial
+        params = {"url": str(url)}
+        res = await self.session.command("Page.navigate", params, timeoutMs)
+        when typeOf(res) == "dictionary" or typeOf(res) == "dict" {
+            when has_key(res, "errorText") and res["errorText"] != nil and str(res["errorText"]) != "" {
+                throw NavigationError("Navigation to " + str(url) + " failed: " + str(res["errorText"]), str(url))
+            }
+            # Same-document navigations (e.g. only a #hash change) return no
+            # loaderId and fire no load event.
+            when not has_key(res, "loaderId") or str(browserOpt(res, "loaderId", "")) == "" {
+                browserSleep(50)
+                give nil
+            }
+        }
+        await self._waitForLoadAfter(before, waitUntil, timeoutMs)
+        give nil
+    }
+
+    task setContent(html, options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultNavigationTimeout)
+        expr = "document.open(); document.write(" + browserJson(str(html)) + "); document.close(); true"
+        await self.evaluate(expr, timeoutMs)
+        await self._waitReadyState(timeoutMs, true)
+        give nil
+    }
+
+    task url() {
+        v = await self.evaluate("window.location.href")
+        when typeOf(v) == "string" { give v }
+        give ""
+    }
+
+    task title() {
+        v = await self.evaluate("document.title")
+        when typeOf(v) == "string" { give v }
+        give ""
+    }
+
+    task content() {
+        v = await self.evaluate("(document.doctype ? '<!DOCTYPE ' + document.doctype.name + '>' : '') + (document.documentElement ? document.documentElement.outerHTML : '')")
+        when typeOf(v) == "string" { give v }
+        give ""
+    }
+
+    task reload(options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultNavigationTimeout)
+        waitUntil = str(browserOpt(options, "waitUntil", "load"))
+        before = self._loadSerial
+        await self.session.command("Page.reload", {}, timeoutMs)
+        await self._waitForLoadAfter(before, waitUntil, timeoutMs)
+        give nil
+    }
+
+    task _historyNavigate(delta, options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultNavigationTimeout)
+        waitUntil = str(browserOpt(options, "waitUntil", "load"))
+        hist = await self.session.command("Page.getNavigationHistory", {}, timeoutMs)
+        idx = floor(browserOpt(hist, "currentIndex", 0)) + floor(delta)
+        entries = browserOpt(hist, "entries", [])
+        when typeOf(entries) != "array" or idx < 0 or idx >= len(entries) {
+            give false
+        }
+        before = self._loadSerial
+        entryId = entries[idx]["id"]
+        await self.session.command("Page.navigateToHistoryEntry", {"entryId": entryId}, timeoutMs)
+        await self._waitForLoadAfter(before, waitUntil, timeoutMs)
+        give true
+    }
+
+    task goBack(options = nil) {
+        give await self._historyNavigate(-1, options)
+    }
+
+    task goForward(options = nil) {
+        give await self._historyNavigate(1, options)
+    }
+
+    task waitForLoadState(state = "load", timeoutOrOptions = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(timeoutOrOptions, self.defaultNavigationTimeout)
+        st = str(state)
+        when st == "networkidle" {
+            await self._waitReadyState(timeoutMs, true)
+            browserSleep(500)
+            give nil
+        }
+        when st == "domcontentloaded" {
+            await self._waitReadyState(timeoutMs, false)
+            give nil
+        }
+        await self._waitReadyState(timeoutMs, true)
+        give nil
+    }
+
+    task waitForTimeout(ms) {
+        browserSleep(floor(ms))
+        # Pump pending CDP events (console/pageerror/dialog/load) before returning.
+        try { await self.evaluate("1", 5000) } catch (e) { }
+        give nil
+    }
+
+    task waitForFunction(expression, arg = nil, options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        polling = floor(browserOpt(options, "polling", 100))
+        when polling < 1 { polling = 1 }
+        start = clock()
+        while true {
+            value = nil
+            ok = false
+            try {
+                value = await self._evalMaybeFunction(expression, arg, timeoutMs)
+                ok = browserTruthy(value)
+            } catch (e) {
+                ok = false
+            }
+            when ok { give value }
+            when timeoutMs > 0 and (clock() - start) >= timeoutMs {
+                throw BrowserTimeoutError("waitForFunction timed out after " + str(timeoutMs) + " ms", timeoutMs, "waitForFunction")
+            }
+            browserSleep(polling)
+        }
+    }
+
+    task waitForURL(pattern, options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        start = clock()
+        while true {
+            cur = ""
+            try { cur = await self.url() } catch (e) { cur = "" }
+            matched = false
+            pt = typeOf(pattern)
+            when pt == "string" {
+                target = str(pattern)
+                matched = cur == target
+                when not matched and startsWith(target, "*") and endsWith(target, "*") and len(target) >= 2 {
+                    needle = substr(target, 1, len(target) - 2)
+                    matched = indexOf(cur, needle) != -1
+                }
+            } other {
+                matched = browserTruthy(pattern(cur))
+            }
+            when matched { give cur }
+            when timeoutMs > 0 and (clock() - start) >= timeoutMs {
+                throw BrowserTimeoutError("waitForURL timed out after " + str(timeoutMs) + " ms (current URL: " + cur + ")", timeoutMs, "waitForURL")
+            }
+            browserSleep(50)
+        }
+    }
+
+    # ── Viewport, scripts, styles ──────────────────────────────────────────
+
+    task setViewportSize(width, height) {
+        self._ensureOpen()
+        w = floor(width)
+        h = floor(height)
+        when w <= 0 or h <= 0 { throw BrowserError("setViewportSize: width and height must be > 0") }
+        await self.session.command("Emulation.setDeviceMetricsOverride", {
+            "width": w,
+            "height": h,
+            "deviceScaleFactor": 1,
+            "mobile": false
+        }, self.defaultTimeout)
+        self.viewportWidth = w
+        self.viewportHeight = h
+        give self
+    }
+
+    task viewportSize() {
+        give {"width": self.viewportWidth, "height": self.viewportHeight}
+    }
+
+    task setUserAgent(userAgent, acceptLanguage = "en-US", platform = "Win32") {
+        self._ensureOpen()
+        params = {"userAgent": str(userAgent)}
+        when str(acceptLanguage) != "" { params["acceptLanguage"] = str(acceptLanguage) }
+        when str(platform) != "" { params["platform"] = str(platform) }
+        await self.session.command("Network.setUserAgentOverride", params, self.defaultTimeout)
+        give self
+    }
+
+    task addScriptTag(options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        url = browserOpt(options, "url", nil)
+        when typeOf(url) == "string" and url != "" {
+            expr = "new Promise(function(resolve, reject) { var s = document.createElement('script'); s.src = " + browserJson(str(url)) + "; s.onload = function() { resolve(true); }; s.onerror = function() { reject(new Error('Failed to load script ' + " + browserJson(str(url)) + ")); }; document.head.appendChild(s); })"
+            await self.evaluate(expr, timeoutMs)
+            give nil
+        }
+        content = browserOpt(options, "content", nil)
+        when content == nil {
+            p = browserOpt(options, "path", nil)
+            when typeOf(p) == "string" {
+                content = readFile(str(p))
+            }
+        }
+        when content == nil { throw BrowserError("addScriptTag expects options with url, content or path") }
+        expr = "var s = document.createElement('script'); s.text = " + browserJson(str(content)) + "; document.head.appendChild(s); true"
+        await self.evaluate(expr, timeoutMs)
+        give nil
+    }
+
+    task addStyleTag(options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        url = browserOpt(options, "url", nil)
+        when typeOf(url) == "string" and url != "" {
+            expr = "new Promise(function(resolve, reject) { var l = document.createElement('link'); l.rel = 'stylesheet'; l.href = " + browserJson(str(url)) + "; l.onload = function() { resolve(true); }; l.onerror = function() { reject(new Error('Failed to load stylesheet ' + " + browserJson(str(url)) + ")); }; document.head.appendChild(l); })"
+            await self.evaluate(expr, timeoutMs)
+            give nil
+        }
+        content = browserOpt(options, "content", nil)
+        when content == nil {
+            p = browserOpt(options, "path", nil)
+            when typeOf(p) == "string" {
+                content = readFile(str(p))
+            }
+        }
+        when content == nil { throw BrowserError("addStyleTag expects options with url, content or path") }
+        expr = "var s = document.createElement('style'); s.textContent = " + browserJson(str(content)) + "; document.head.appendChild(s); true"
+        await self.evaluate(expr, timeoutMs)
+        give nil
+    }
+
+    # ── Screenshots and PDFs ───────────────────────────────────────────────
+
+    task screenshot(options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        format = str(browserOpt(options, "format", "png"))
+        params = {"format": format}
+        when format == "jpeg" or format == "webp" {
+            q = browserOpt(options, "quality", nil)
+            when q != nil { params["quality"] = floor(q) }
+        }
+        clip = browserOpt(options, "clip", nil)
+        fullPage = browserOpt(options, "fullPage", false) == true
+        when typeOf(clip) == "dictionary" or typeOf(clip) == "dict" {
+            params["clip"] = {
+                "x": browserOpt(clip, "x", 0),
+                "y": browserOpt(clip, "y", 0),
+                "width": browserOpt(clip, "width", self.viewportWidth),
+                "height": browserOpt(clip, "height", self.viewportHeight),
+                "scale": 1
+            }
+        } other when fullPage {
+            metrics = await self.session.command("Page.getLayoutMetrics", {}, timeoutMs)
+            cs = browserOpt(metrics, "cssContentSize", nil)
+            when cs == nil { cs = browserOpt(metrics, "contentSize", nil) }
+            when cs != nil {
+                params["clip"] = {
+                    "x": 0,
+                    "y": 0,
+                    "width": browserOpt(cs, "width", self.viewportWidth),
+                    "height": browserOpt(cs, "height", self.viewportHeight),
+                    "scale": 1
+                }
+                params["captureBeyondViewport"] = true
+            }
+        }
+        res = await self.session.command("Page.captureScreenshot", params, timeoutMs)
+        data = str(browserOpt(res, "data", ""))
+        bytes = browserB64Decode(data)
+        pathOpt = browserOpt(options, "path", nil)
+        when typeOf(pathOpt) == "string" and pathOpt != "" {
+            writeFile(str(pathOpt), bytes)
+        }
+        give bytes
+    }
+
+    task pdf(options = nil) {
+        self._ensureOpen()
+        timeoutMs = browserTimeout(options, self.defaultTimeout)
+        params = {}
+        copyKeys = ["landscape", "displayHeaderFooter", "printBackground", "scale", "paperWidth", "paperHeight", "marginTop", "marginBottom", "marginLeft", "marginRight", "pageRanges", "preferCSSPageSize", "headerTemplate", "footerTemplate", "generateTaggedPDF"]
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            get k in copyKeys {
+                when has_key(options, k) and options[k] != nil { params[k] = options[k] }
+            }
+        }
+        res = await self.session.command("Page.printToPDF", params, timeoutMs)
+        data = str(browserOpt(res, "data", ""))
+        bytes = browserB64Decode(data)
+        pathOpt = browserOpt(options, "path", nil)
+        when typeOf(pathOpt) == "string" and pathOpt != "" {
+            writeFile(str(pathOpt), bytes)
+        }
+        give bytes
+    }
+
+    # ── Cookies ─────────────────────────────────────────────────────────────
+
+    task cookies(timeout = nil) {
+        timeoutMs = browserTimeout(timeout, self.defaultTimeout)
+        res = await self.session.command("Network.getAllCookies", {}, timeoutMs)
+        when typeOf(res) == "dictionary" or typeOf(res) == "dict" {
+            when has_key(res, "cookies") { give res["cookies"] }
+        }
+        give []
+    }
+
+    task setCookie(cookie, timeout = nil) {
+        timeoutMs = browserTimeout(timeout, self.defaultTimeout)
+        res = await self.session.command("Network.setCookie", cookie, timeoutMs)
+        when typeOf(res) == "dictionary" or typeOf(res) == "dict" {
+            when has_key(res, "success") { give res["success"] == true }
+        }
+        give false
+    }
+
+    task clearCookies(timeout = nil) {
+        timeoutMs = browserTimeout(timeout, self.defaultTimeout)
+        await self.session.command("Network.clearBrowserCookies", {}, timeoutMs)
+        give nil
+    }
+
+    task close() {
+        when self.closed { give nil }
+        self.closed = true
+        try {
+            when self.browser != nil { self.browser._closePage(self) }
+        } catch (e) { }
+        give nil
+    }
+}

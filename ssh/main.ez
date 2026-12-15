@@ -1,0 +1,22 @@
+# ============================================================================
+# ssh — SSH/SFTP/SCP automation for EZ (Windows OpenSSH backend)
+# ============================================================================
+
+use "ssh/src/errors.ez"
+use "ssh/src/util.ez"
+use "ssh/src/client.ez"
+
+export SshError
+export SshClient
+
+# Convenience: run a command on host and return {stdout, stderr, exitCode, ok}.
+export task sshRun(host, command, options = nil) {
+    client = await SshClient.connect(host, options)
+    give await client.run(command)
+}
+
+# Convenience: run a command and return stdout (throws SshError on failure).
+export task sshExec(host, command, options = nil) {
+    client = await SshClient.connect(host, options)
+    give await client.exec(command)
+}

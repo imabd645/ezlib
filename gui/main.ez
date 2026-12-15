@@ -19,6 +19,47 @@ guiColors = {
     "orange": [255, 165, 0  ]
 }
 
+# Resolve a color name (from guiColors) or an [r, g, b] array to [r, g, b].
+task guiResolveColor(c) {
+    when typeOf(c) == "array" {
+        when len(c) >= 3 { give [floor(c[0]), floor(c[1]), floor(c[2])] }
+    }
+    when typeOf(c) == "string" and has_key(guiColors, c) {
+        give guiColors[c]
+    }
+    give [0, 0, 0]
+}
+
+# Win32 helpers used to set the selected item of native ComboBox controls.
+__gui_user32 = FFI.Library.load("user32.dll")
+__gui_FindWindowA = FFI.Library.getFunction(__gui_user32, "FindWindowA")
+__gui_FindWindowExA = FFI.Library.getFunction(__gui_user32, "FindWindowExA")
+__gui_SendMessageA = FFI.Library.getFunction(__gui_user32, "SendMessageA")
+
+# Select an item (0-based) in the Nth ComboBox child of a window created by
+# gui.window(title, ...). CB_SETCURSEL = 0x014E.
+export task selectDropdownIndex(windowTitle, comboIndex, itemIndex) {
+    when __gui_FindWindowA == 0 or __gui_FindWindowExA == 0 or __gui_SendMessageA == 0 {
+        give false
+    }
+    top = FFI.Call.call(__gui_FindWindowA, "ptr", "EZWindowClass", str(windowTitle))
+    when top == 0 {
+        # Fallback: first EZ top-level window (title lookup can fail if the
+        # window manager returns a different caption encoding).
+        top = FFI.Call.call(__gui_FindWindowA, "ptr", "EZWindowClass", 0)
+    }
+    when top == 0 { give false }
+    combo = 0
+    i = 0
+    while i <= floor(comboIndex) {
+        combo = FFI.Call.call(__gui_FindWindowExA, "ptr", top, combo, "ComboBox", 0)
+        when combo == 0 { give false }
+        i = i + 1
+    }
+    FFI.Call.call(__gui_SendMessageA, "ptr", combo, 0x014E, floor(itemIndex), 0)
+    give true
+}
+
 # ============================================================================
 # Widget — Base class for all GUI elements
 # ============================================================================
@@ -40,6 +81,11 @@ export task saveFileDialog(title, filter) { give gui_save_file_dialog(title, fil
 export task chooseColor() { give gui_choose_color() }
 export task getClipboard() { give gui_clipboard_get() }
 export task setClipboard(text) { give gui_clipboard_set(text) }
+
+# Main entry point: create a top-level window.
+export task window(title, width, height) {
+    give Window(str(title), floor(width), floor(height))
+}
 
 
 export model Widget {
@@ -441,25 +487,57 @@ export model Canvas extends Widget {
     task endDraw() { gui_end_draw(self.handle); give self }
     
     task clear(r, g, b) { gui_clear(self.handle, r, g, b); give self }
+    task clearColor(c) {
+        rgb = guiResolveColor(c)
+        gui_clear(self.handle, rgb[0], rgb[1], rgb[2])
+        give self
+    }
+
+    # Disable wheel/keyboard scrolling on this canvas (keeps static drawing intact).
+    task lockScroll() {
+        gui_set_scroll_range(self.handle, 0, 0)
+        give self
+    }
     
     task drawRect(x, y, w, h, cName) {
-        rgb = guiColors[cName]
-        when not rgb { rgb = [0, 0, 0] }
+        rgb = guiResolveColor(cName)
         gui_draw_rect(self.handle, x, y, w, h, rgb[0], rgb[1], rgb[2])
         give self
     }
     
     task drawCircle(x, y, radius, cName) {
-        rgb = guiColors[cName]
-        when not rgb { rgb = [0, 0, 0] }
+        rgb = guiResolveColor(cName)
         gui_draw_circle(self.handle, x, y, radius, rgb[0], rgb[1], rgb[2])
         give self
     }
     
     task drawText(text, x, y, size, cName) {
-        rgb = guiColors[cName]
-        when not rgb { rgb = [0, 0, 0] }
+        rgb = guiResolveColor(cName)
         gui_draw_text(self.handle, text, x, y, size, rgb[0], rgb[1], rgb[2])
+        give self
+    }
+
+    # Draw a line using overlapping circles (the native canvas has no line primitive).
+    # cName accepts a color name or [r, g, b]. radius controls thickness.
+    task drawLine(x1, y1, x2, y2, cName, radius = 2) {
+        rgb = guiResolveColor(cName)
+        r = floor(radius)
+        when r < 1 { r = 1 }
+        dx = x2 - x1
+        dy = y2 - y1
+        dist = sqrt(dx * dx + dy * dy)
+        spacing = r
+        when spacing < 1 { spacing = 1 }
+        steps = floor(dist / spacing)
+        when steps < 1 { steps = 1 }
+        i = 0
+        while i <= steps {
+            t = i / steps
+            x = round(x1 + dx * t)
+            y = round(y1 + dy * t)
+            gui_draw_circle(self.handle, x, y, r, rgb[0], rgb[1], rgb[2])
+            i = i + 1
+        }
         give self
     }
 }
@@ -779,7 +857,14 @@ export model ScrollPanel extends Panel {
 
 export model Window extends ContainerWidget {
     init(title, width, height) {
+        self.title = str(title)
         self.handle = gui_create_window(title, width, height)
+    }
+
+    # Select an item in the Nth dropdown created on this window.
+    task selectDropdown(comboIndex, itemIndex) {
+        selectDropdownIndex(self.title, comboIndex, itemIndex)
+        give self
     }
 
     # Window-only widget factories

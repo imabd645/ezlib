@@ -1,0 +1,44 @@
+# ============================================================================
+# browser example — launch headless Chromium, interact with a page, screenshot
+#
+#   ez examples/example.ez
+# ============================================================================
+
+use "browser"
+
+browser = await Browser.launch({"headless": true, "defaultTimeout": 10000})
+page = await browser.newPage()
+
+await page.setContent("<html><head><title>EZ Browser</title></head><body>" +
+    "<h1>Hello from EZ</h1>" +
+    "<input id='name' placeholder='Your name'>" +
+    "<button id='greet' onclick=\"document.getElementById('out').textContent='Hello, ' + document.getElementById('name').value + '!'\">Greet</button>" +
+    "<div id='out'></div>" +
+    "</body></html>")
+
+out "Title: " + await page.title()
+
+page.on("console", |msg| {
+    out "[console." + msg["type"] + "] " + msg["text"]
+})
+
+await page.locator("#name").fill("World")
+await page.locator("#greet").click()
+out "Result: " + await page.textContent("#out")
+
+await page.evaluate("console.log('greeting sent'); 1")
+
+# Screenshot to a file
+shotPath = __process_cwd() + "/browser_example.png"
+await page.screenshot({"path": shotPath})
+out "Screenshot saved: " + shotPath + " (" + str(File.size(shotPath)) + " bytes)"
+
+# A second page in its own browser context (isolated cookies/storage)
+ctx2 = await browser.newContext({"viewport": {"width": 640, "height": 480}})
+page2 = await ctx2.newPage()
+await page2.goto("data:text/html,<title>Second</title><h1>Another page</h1>")
+out "Second page: " + await page2.title() + " — " + await page2.locator("h1").innerText()
+
+await ctx2.close()
+await browser.close()
+out "Done."

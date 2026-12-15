@@ -1,0 +1,108 @@
+# ============================================================================
+# snapchat/src/selectors.ez — Snapchat Web selector candidates
+# ============================================================================
+#
+# Snapchat's web client uses hashed CSS-module class names that change on every
+# deploy. The primary candidates use stable attributes (title, SVG icon paths,
+# roles, placeholders) with the hashed classes only as last-resort fallbacks.
+#
+# Every step accepts a LIST of candidate selectors; the first visible match
+# wins. Selector forms supported by the browser package:
+#   CSS (default), css=..., xpath=..., text=..., text=/regex/i,
+#   role=button[name=/regex/i], :has-text("..."), :text-is("..."),
+#   testid=..., id=...
+
+export task snapSelectorList() {
+    give {
+        "logged_in": [
+            "input[role=\"searchbox\"][placeholder*=\"search\" i]",
+            "input[placeholder*=\"search\" i]",
+            "button[title=\"New Chat\"]",
+            "button[title=\"Close Chat\"]"
+        ],
+        "login_wall": [
+            "input[name=\"username\"]",
+            "input[name=\"password\"]",
+            "text=/log in to snapchat/i",
+            "text=/sign in to snapchat/i"
+        ],
+        "search_input": [
+            "input[role=\"searchbox\"]",
+            "input[placeholder*=\"search\" i]",
+            "input[aria-label*=\"search\" i]",
+            "[role=\"searchbox\"]"
+        ],
+        "result_row": [
+            "nav [role=\"listitem\"]",
+            "nav li",
+            "ul [role=\"listitem\"]",
+            "[role=\"listitem\"]",
+            "li"
+        ],
+        "chat_open_marker": [
+            "button[title=\"Close Chat\"]",
+            "div[role=\"textbox\"][contenteditable=\"true\"][placeholder*=\"chat\" i]"
+        ],
+        "camera_button": [
+            "button:has(svg path[d*=\"M35 45.118\"])",
+            "button.cDumY"
+        ],
+        "webcam_video": [
+            "video#local-video",
+            "video"
+        ],
+        "close_composer": [
+            "button[title=\"Turn off camera\"]"
+        ],
+        "shutter_button": [
+            "button:has(> div[aria-roledescription=\"draggable\"])",
+            "button:has(div[aria-roledescription=\"draggable\"])",
+            "button.fE2D5"
+        ],
+        "preview_marker": [
+            "button[title=\"Add a caption\"]",
+            "button[title*=\"Close snap preview\" i]"
+        ],
+        "caption_button": [
+            "button[title=\"Add a caption\"]"
+        ],
+        "caption_input": [
+            "textarea[aria-label=\"Caption Input\"]",
+            "textarea[aria-label*=\"caption\" i]",
+            "input[placeholder*=\"caption\" i]"
+        ],
+        "send_to_button": [
+            "role=button[name=/^send to$/i]",
+            "button:has-text(\"Send To\")"
+        ],
+        "send_button": [
+            "button[type=\"submit\"]:has-text(\"Send\")",
+            "role=button[name=/^send$/i]",
+            "button:text-is(\"Send\")"
+        ],
+        "upload_input": [
+            "input[type=\"file\"][name=\"uploadImages\"]",
+            "input[type=\"file\"]"
+        ],
+        "chat_send_button": [
+            "button:has(svg path[d*=\"M13.536 7.248\"])",
+            "button.IHV_t"
+        ],
+        "webcam_error": [
+            "text=/camera (is )?(not|unavailable|blocked)/i",
+            "text=/allow (camera|access)/i",
+            "text=/no camera/i",
+            "text=/enable camera/i"
+        ]
+    }
+}
+
+export SNAP_MEDIA_EXTS = [".jpg", ".jpeg", ".png", ".gif"]
+
+export SNAP_SEND_ENDPOINT_HINTS = [
+    "CreateContentMessage",
+    "CreateTextMessage",
+    "CreateMediaMessage",
+    "CreateChatMessage",
+    "web-blizzard/web/send"
+]

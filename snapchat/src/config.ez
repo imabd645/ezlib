@@ -1,0 +1,154 @@
+# ============================================================================
+# snapchat/src/config.ez — configuration loading, defaults and saving
+# ============================================================================
+
+use "snapchat/src/errors.ez"
+use "snapchat/src/util.ez"
+
+export model SnapConfig {
+    init(root, path, data) {
+        self.root = root
+        self.path = path
+        self.data = data
+    }
+
+    static task defaults() {
+        give {
+            "friends": [],
+            "caption": "",
+            "mode": "camera",
+            "camera_source": "fake",
+            "batch": true,
+            "media_dir": "media",
+            "headless": false,
+            "min_delay_sec": 4,
+            "max_delay_sec": 9,
+            "schedule_time": "09:00",
+            "interval_min": 5,
+            "start_url": "https://web.snapchat.com/",
+            "profile_dir": "profile",
+            "logs_dir": "logs",
+            "screenshots_dir": "screenshots",
+            "default_timeout": 10000
+        }
+    }
+
+    # Load config.json (or configPath) under rootDir. Missing files yield the
+    # defaults; unknown extra keys in the file are preserved.
+    static task load(rootDir = nil, configPath = nil, overrides = nil) {
+        root = rootDir
+        when root == nil or str(root) == "" { root = __process_cwd() }
+        root = replace(str(root), "\\", "/")
+        while endsWith(root, "/") { root = substr(root, 0, len(root) - 1) }
+
+        path = configPath
+        when path == nil or str(path) == "" { path = snapPathJoin(root, "config.json") }
+        path = replace(str(path), "\\", "/")
+
+        data = SnapConfig.defaults()
+        when File.exists(path) {
+            text = readFile(path)
+            parsed = nil
+            try { parsed = parse_json(text) } catch (pe) {
+                throw SnapError("config file is not valid JSON: " + path + " (" + str(pe) + ")")
+            }
+            when typeOf(parsed) != "dictionary" and typeOf(parsed) != "dict" {
+                throw SnapError("config file must contain a JSON object: " + path)
+            }
+            get k in keys(parsed) { data[k] = parsed[k] }
+        }
+
+        cfg = SnapConfig(root, path, data)
+        when typeOf(overrides) == "dictionary" or typeOf(overrides) == "dict" {
+            cfg.applyOptions(overrides)
+        }
+        give cfg
+    }
+
+    # Apply API options (camelCase or snake_case) on top of the loaded config.
+    task applyOptions(options) {
+        when typeOf(options) != "dictionary" and typeOf(options) != "dict" { give self }
+        pairs = [
+            ["cameraSource", "camera_source"],
+            ["mediaDir", "media_dir"],
+            ["profileDir", "profile_dir"],
+            ["logsDir", "logs_dir"],
+            ["screenshotsDir", "screenshots_dir"],
+            ["startUrl", "start_url"],
+            ["minDelaySec", "min_delay_sec"],
+            ["maxDelaySec", "max_delay_sec"],
+            ["scheduleTime", "schedule_time"],
+            ["intervalMin", "interval_min"],
+            ["defaultTimeout", "default_timeout"],
+            ["stateFile", "state_file"]
+        ]
+        get k in keys(options) {
+            target = k
+            get pair in pairs {
+                when pair[0] == k { target = pair[1] }
+            }
+            isMeta = target == "configPath" or target == "config" or target == "root"
+            when not isMeta and options[k] != nil { self.data[target] = options[k] }
+        }
+        give self
+    }
+
+    task get(key, fallback = nil) {
+        when has_key(self.data, key) {
+            when self.data[key] != nil { give self.data[key] }
+        }
+        give fallback
+    }
+
+    task set(key, value) {
+        self.data[key] = value
+        give self
+    }
+
+    task save() {
+        parent = snapParentDir(self.path)
+        when parent != "" { snapMkdir(parent) }
+        writeFile(self.path, to_json(self.data))
+        give self
+    }
+
+    task clone() {
+        returnCopy = {}
+        get k in keys(self.data) { returnCopy[k] = self.data[k] }
+        give SnapConfig(self.root, self.path, returnCopy)
+    }
+
+    task rootPath(relPath) {
+        p = str(relPath)
+        when snapIsAbsPath(p) { give replace(p, "\\", "/") }
+        give snapPathJoin(self.root, p)
+    }
+
+    task profileDir() { give self.rootPath(self.get("profile_dir", "profile")) }
+    task logsDir() { give self.rootPath(self.get("logs_dir", "logs")) }
+    task screenshotsDir() { give self.rootPath(self.get("screenshots_dir", "screenshots")) }
+    task mediaDir() { give self.rootPath(self.get("media_dir", "media")) }
+    task startUrl() { give str(self.get("start_url", "https://web.snapchat.com/")) }
+    task statePath() {
+        custom = self.get("state_file", nil)
+        when custom != nil and str(custom) != "" { give self.rootPath(str(custom)) }
+        give snapPathJoin(self.logsDir(), "state.json")
+    }
+
+    task friends() {
+        result = []
+        raw = self.get("friends", [])
+        when typeOf(raw) != "array" { give result }
+        get item in raw {
+            name = trim(str(item))
+            when name != "" {
+                exists = false
+                get existing in result {
+                    when lower(existing) == lower(name) { exists = true }
+                }
+                when not exists { push(result, name) }
+            }
+        }
+        give result
+    }
+}

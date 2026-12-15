@@ -1,0 +1,295 @@
+# ============================================================================
+# process/src/process.ez — Process model (run, background, capture, wait/kill)
+# ============================================================================
+
+use "ffi" as ffi
+use "env" as env
+use "fs" as fs
+use "process/src/errors.ez"
+use "process/src/util.ez"
+use "process/src/native.ez"
+
+export model Process {
+    init(pid, handle, tempDir, stdoutPath, stderrPath, wrapperPath, command, startedAt) {
+        self.pid = pid
+        self.handle = handle
+        self.tempDir = tempDir
+        self.stdoutPath = stdoutPath
+        self.stderrPath = stderrPath
+        self.wrapperPath = wrapperPath
+        self.command = command
+        self.startedAt = startedAt
+        self.exited = false
+        self.exitCode = nil
+        self.timedOut = false
+        self._closed = false
+    }
+
+    task _closeHandle() {
+        when self.handle != 0 {
+            try { __proc_CloseHandle(self.handle) } catch (e) { }
+            self.handle = 0
+        }
+        give nil
+    }
+
+    # ----- start / spawn -----
+    # Starts a process without waiting. Returns a Process handle.
+    static task start(command, options = nil) {
+        opts = processCopyDict(options)
+        dir = processNewTempDir()
+        wrapperPath = processJoin(dir, "run.cmd")
+        stdinPath = processJoin(dir, "stdin.txt")
+        outPath = processJoin(dir, "stdout.txt")
+        errPath = processJoin(dir, "stderr.txt")
+        crlf = chr(13) + chr(10)
+
+        lines = []
+        push(lines, "@echo off")
+        push(lines, "setlocal EnableExtensions")
+
+        cwd = str(processOpt(opts, "cwd", ""))
+        when cwd != "" {
+            push(lines, "cd /d " + processQuotePath(cwd) + " || exit /b 1")
+        }
+        envVars = processOpt(opts, "env", nil)
+        when typeOf(envVars) == "dictionary" or typeOf(envVars) == "dict" {
+            get k in keys(envVars) {
+                push(lines, processSetEnvLine(k, envVars[k]))
+            }
+        }
+        cmdLineForBatch = processCommandLine(command, opts)
+        push(lines, cmdLineForBatch)
+        body = join(lines, crlf) + crlf
+        processWriteFileSafe(wrapperPath, body)
+
+        hasInput = false
+        inputData = processOpt(opts, "input", nil)
+        when typeOf(inputData) == "string" {
+            processWriteFileSafe(stdinPath, inputData)
+            hasInput = true
+        }
+
+        comspec = processToBackslash(str(env.sys("ComSpec", "C:/Windows/System32/cmd.exe")))
+        wrapperBack = processToBackslash(wrapperPath)
+        outBack = processToBackslash(outPath)
+        errBack = processToBackslash(errPath)
+
+        inner = "\"" + wrapperBack + "\""
+        when hasInput {
+            inner = inner + " < \"" + processToBackslash(stdinPath) + "\""
+        }
+        inner = inner + " > \"" + outBack + "\" 2> \"" + errBack + "\""
+        cmdLine = processQuoteArg(comspec) + " /d /s /c \"" + inner + "\""
+
+        flags = 0
+        windowMode = lower(str(processOpt(opts, "window", "hidden")))
+        when windowMode == "hidden" or windowMode == "" {
+            flags = 0x08000000          # CREATE_NO_WINDOW
+        } other when windowMode == "new" or windowMode == "console" {
+            flags = 0x00000010          # CREATE_NEW_CONSOLE
+        } other when windowMode == "detached" {
+            flags = 0x00000008          # DETACHED_PROCESS
+        } other when windowMode == "normal" {
+            flags = 0
+        } other {
+            flags = 0x08000000
+        }
+        when processOpt(opts, "newProcessGroup", false) == true {
+            flags = flags | 0x00000200      # CREATE_NEW_PROCESS_GROUP
+        }
+
+        buf = ffi.alloc(len(cmdLine) + 16)
+        buf.writeString(0, cmdLine)
+        si = ffi.alloc(104)
+        si.writeUInt32(0, 104)
+        pi = ffi.alloc(24)
+
+        ok = __proc_CreateProcessA(0, buf.addr(), 0, 0, 0, flags, 0, 0, si.addr(), pi.addr())
+        when ok == 0 {
+            errCode = __proc_GetLastError()
+            try { buf.free() } catch (e1) { }
+            try { si.free() } catch (e2) { }
+            try { pi.free() } catch (e3) { }
+            processCleanupDir(dir)
+            throw ProcessError("could not start process (Win32 error " + str(errCode) + "): " + str(command))
+        }
+        hProcess = pi.readUInt64(0)
+        hThread = pi.readUInt64(8)
+        pid = pi.readUInt32(16)
+        try { __proc_CloseHandle(hThread) } catch (e4) { }
+        try { buf.free() } catch (e5) { }
+        try { si.free() } catch (e6) { }
+        try { pi.free() } catch (e7) { }
+
+        give Process(pid, hProcess, dir, outPath, errPath, wrapperPath, str(command), clock())
+    }
+
+    static task spawn(command, options = nil) {
+        give await Process.start(command, options)
+    }
+
+    static task background(command, options = nil) {
+        give await Process.start(command, options)
+    }
+
+    static task startShell(command, options = nil) {
+        opts = processCopyDict(options)
+        opts["shell"] = true
+        give await Process.start(command, opts)
+    }
+
+    # ----- synchronous run -----
+    # Runs and waits. Returns {pid, exitCode, stdout, stderr, ok, timedOut, durationMs}.
+    # If options["background"] == true, returns a Process handle instead.
+    static task run(command, options = nil) {
+        opts = processCopyDict(options)
+        when processOpt(opts, "background", false) == true {
+            give await Process.start(command, opts)
+        }
+        started = clock()
+        proc = await Process.start(command, opts)
+        timeoutMs = floor(processOpt(opts, "timeoutMs", 0))
+        code = await proc.wait(timeoutMs)
+        wasTimedOut = proc.timedOut
+        when wasTimedOut {
+            await proc.kill()
+        }
+        stdoutText = processReadFileSafe(proc.stdoutPath)
+        stderrText = processReadFileSafe(proc.stderrPath)
+        result = {
+            "pid": proc.pid,
+            "exitCode": proc.exitCode,
+            "stdout": stdoutText,
+            "stderr": stderrText,
+            "ok": (not wasTimedOut) and proc.exitCode == 0,
+            "timedOut": wasTimedOut,
+            "durationMs": round(clock() - started)
+        }
+        processCleanupDir(proc.tempDir)
+        proc.tempDir = ""
+        proc._closed = true
+        give result
+    }
+
+    static task runShell(command, options = nil) {
+        opts = processCopyDict(options)
+        opts["shell"] = true
+        give await Process.run(command, opts)
+    }
+
+    # ----- control/wait -----
+    # Waits for exit. Returns exit code, or nil if timeoutMs elapsed (0 = wait forever).
+    task wait(timeoutMs = 0) {
+        when self.exited { give self.exitCode }
+        when self.handle == 0 { give nil }
+        ms = floor(timeoutMs)
+        when ms <= 0 { ms = 4294967295 }
+        res = __proc_WaitForSingleObject(self.handle, ms)
+        when res == 0 {
+            codeBuf = ffi.alloc(8)
+            __proc_GetExitCodeProcess(self.handle, codeBuf.addr())
+            self.exitCode = floor(codeBuf.readUInt32(0))
+            try { codeBuf.free() } catch (e) { }
+            self.exited = true
+            self.timedOut = false
+            await self._closeHandle()
+            give self.exitCode
+        }
+        self.timedOut = true
+        give nil
+    }
+
+    task isRunning() {
+        when self.exited { give false }
+        when self.handle == 0 { give false }
+        res = __proc_WaitForSingleObject(self.handle, 0)
+        when res == 0 {
+            codeBuf = ffi.alloc(8)
+            __proc_GetExitCodeProcess(self.handle, codeBuf.addr())
+            self.exitCode = floor(codeBuf.readUInt32(0))
+            try { codeBuf.free() } catch (e) { }
+            self.exited = true
+            await self._closeHandle()
+            give false
+        }
+        give true
+    }
+
+    task status() {
+        running = await self.isRunning()
+        give {
+            "pid": self.pid,
+            "running": running,
+            "exited": self.exited,
+            "exitCode": self.exitCode,
+            "timedOut": self.timedOut
+        }
+    }
+
+    task kill() {
+        when self.exited { give false }
+        when self.handle == 0 { give false }
+        try { system("taskkill /F /T /PID " + str(self.pid) + " >NUL 2>&1") } catch (e) { }
+        try { __proc_TerminateProcess(self.handle, 1) } catch (e2) { }
+        res = await self.wait(3000)
+        when not self.exited {
+            self.exited = true
+            self.exitCode = -1
+            await self._closeHandle()
+        }
+        give true
+    }
+
+    # ----- output -----
+    task stdout() {
+        give processReadFileSafe(self.stdoutPath)
+    }
+
+    task stderr() {
+        give processReadFileSafe(self.stderrPath)
+    }
+
+    # Wait (optional timeout) then return the result dictionary.
+    task result(timeoutMs = 0) {
+        await self.wait(timeoutMs)
+        give {
+            "pid": self.pid,
+            "exitCode": self.exitCode,
+            "stdout": processReadFileSafe(self.stdoutPath),
+            "stderr": processReadFileSafe(self.stderrPath),
+            "ok": (not self.timedOut) and self.exitCode == 0,
+            "timedOut": self.timedOut,
+            "running": not self.exited
+        }
+    }
+
+    # Release the process handle; optionally kill first. Temp files are deleted
+    # once the process has exited.
+    task close(killFirst = false) {
+        when killFirst { await self.kill() }
+        await self._closeHandle()
+        when self.exited and self.tempDir != "" {
+            processCleanupDir(self.tempDir)
+            self.tempDir = ""
+        }
+        self._closed = true
+        give nil
+    }
+
+    # Detach without killing: close handle but keep temp directory/output files.
+    task detach() {
+        await self._closeHandle()
+        self._closed = true
+        give nil
+    }
+
+    task cleanup() {
+        when not self.exited { give false }
+        when self.tempDir != "" {
+            processCleanupDir(self.tempDir)
+            self.tempDir = ""
+        }
+        give true
+    }
+}

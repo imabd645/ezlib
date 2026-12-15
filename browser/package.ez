@@ -1,0 +1,19 @@
+{
+  "name": "browser",
+  "version": "0.1.1",
+  "description": "Playwright-style Chromium browser automation for EZ over the Chrome DevTools Protocol (CDP): Browser, BrowserContext, Page, Locator, ElementHandle, Keyboard, Mouse, dialogs, events, screenshots and PDFs.",
+  "author": "Abdullah Masood",
+  "main": "main.ez",
+  "license": "MIT",
+  "keywords": [
+    "browser",
+    "automation",
+    "chromium",
+    "chrome",
+    "edge",
+    "cdp",
+    "playwright",
+    "headless"
+  ],
+  "dependencies": {}
+}

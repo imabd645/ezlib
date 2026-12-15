@@ -1,0 +1,289 @@
+# ============================================================================
+# snapchat/src/util.ez — shared helpers (options, text, paths, file listing)
+# ============================================================================
+
+use "snapchat/src/errors.ez"
+
+export task snapOpt(options, key, fallback = nil) {
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        when has_key(options, key) {
+            when options[key] != nil { give options[key] }
+        }
+    }
+    give fallback
+}
+
+export task snapCopyDict(source) {
+    result = {}
+    when typeOf(source) == "dictionary" or typeOf(source) == "dict" {
+        get k in keys(source) { result[k] = source[k] }
+    }
+    give result
+}
+
+# Collapse runs of whitespace to single spaces and trim (like Python
+# " ".join(text.split())).
+export task snapCollapse(value) {
+    s = str(value)
+    total = len(s)
+    outStr = ""
+    pendingSpace = false
+    started = false
+    i = 0
+    while i < total {
+        ch = substr(s, i, 1)
+        c = ord(ch)
+        when c == 32 or c == 9 or c == 10 or c == 13 or c == 11 or c == 12 {
+            when started { pendingSpace = true }
+        } other {
+            when pendingSpace {
+                outStr = outStr + " "
+                pendingSpace = false
+            }
+            outStr = outStr + ch
+            started = true
+        }
+        i = i + 1
+    }
+    give outStr
+}
+
+# Normalised contact name matching snap_app.py's _norm(): collapse whitespace,
+# lowercase, strip leading '@'.
+export task snapNorm(value) {
+    s = lower(snapCollapse(str(value)))
+    while startsWith(s, "@") { s = substr(s, 1, len(s) - 1) }
+    give s
+}
+
+# Word-boundary search matching Python regex (^|[^a-z0-9_])target($|[^a-z0-9_]).
+export task snapHasWord(hay, target) {
+    h = str(hay)
+    t = str(target)
+    when t == "" { give false }
+    startPos = 0
+    while startPos <= len(h) {
+        rest = substr(h, startPos, len(h) - startPos)
+        rel = indexOf(rest, t)
+        when rel == -1 { give false }
+        idx = startPos + rel
+        beforeOk = true
+        afterOk = true
+        when idx > 0 {
+            c = ord(substr(h, idx - 1, 1))
+            beforeOk = not ((c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95)
+        }
+        afterIdx = idx + len(t)
+        when afterIdx < len(h) {
+            c2 = ord(substr(h, afterIdx, 1))
+            afterOk = not ((c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95)
+        }
+        when beforeOk and afterOk { give true }
+        startPos = idx + 1
+    }
+    give false
+}
+
+# Simple date string (YYYY-MM-DD) using the interpreter's DateTime.
+export task snapToday() {
+    d = DateTime()
+    give d.format("%Y-%m-%d")
+}
+
+export task snapPathJoin(a, b) {
+    left = str(a)
+    right = str(b)
+    while endsWith(left, "/") or endsWith(left, "\\") { left = substr(left, 0, len(left) - 1) }
+    while startsWith(right, "/") or startsWith(right, "\\") { right = substr(right, 1, len(right) - 1) }
+    when left == "" { give right }
+    when right == "" { give left }
+    give left + "/" + right
+}
+
+export task snapIsAbsPath(path) {
+    p = str(path)
+    when p == "" { give false }
+    when indexOf(p, ":") != -1 { give true }
+    when startsWith(p, "/") or startsWith(p, "\\") { give true }
+    give false
+}
+
+export task snapFileName(path) {
+    p = replace(str(path), "\\", "/")
+    idx = -1
+    i = 0
+    while i < len(p) {
+        when substr(p, i, 1) == "/" { idx = i }
+        i = i + 1
+    }
+    when idx != -1 { give substr(p, idx + 1, len(p) - idx - 1) }
+    give p
+}
+
+export task snapParentDir(path) {
+    p = replace(str(path), "\\", "/")
+    idx = -1
+    i = 0
+    while i < len(p) {
+        when substr(p, i, 1) == "/" { idx = i }
+        i = i + 1
+    }
+    when idx <= 0 { give "" }
+    give substr(p, 0, idx)
+}
+
+export task snapFirstLine(value) {
+    s = str(value)
+    idx = indexOf(s, "\n")
+    when idx != -1 { give trim(substr(s, 0, idx)) }
+    give trim(s)
+}
+
+export task snapSanitizeTag(tag) {
+    s = str(tag)
+    outStr = ""
+    i = 0
+    limit = 40
+    while i < len(s) and i < limit {
+        ch = substr(s, i, 1)
+        c = ord(ch)
+        ok = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or ch == "_" or ch == "." or ch == "-"
+        when ok { outStr = outStr + ch } other { outStr = outStr + "_" }
+        i = i + 1
+    }
+    when outStr == "" { outStr = "page" }
+    give outStr
+}
+
+export task snapMkdir(path) {
+    p = str(path)
+    when p != "" {
+        try { system("mkdir \"" + p + "\" >NUL 2>&1") } catch (e) { }
+    }
+    give nil
+}
+
+export task snapOrigin(url) {
+    s = str(url)
+    schemeAt = indexOf(s, "://")
+    when schemeAt == -1 { give s }
+    start = schemeAt + 3
+    slash = indexOf(s, "/")
+    # find first slash at or after start
+    slashIdx = -1
+    i = start
+    while i < len(s) {
+        when substr(s, i, 1) == "/" { slashIdx = i  i = len(s) } other { i = i + 1 }
+    }
+    when slashIdx == -1 { give s }
+    give substr(s, 0, slashIdx)
+}
+
+# Environment variable (or "" when unset).
+__snap_msvcrt = FFI.Library.load("msvcrt.dll")
+__snap_getenv = FFI.Library.getFunction(__snap_msvcrt, "getenv")
+
+export task snapEnv(name) {
+    when __snap_getenv == 0 { give "" }
+    v = FFI.Call.call(__snap_getenv, "string", str(name))
+    when typeOf(v) == "string" { give v }
+    give ""
+}
+
+# List directory and file entries using Win32 FindFirstFileA.
+__snap_kernel32 = FFI.Library.load("kernel32.dll")
+__snap_findFirst = FFI.Library.getFunction(__snap_kernel32, "FindFirstFileA")
+__snap_findNext = FFI.Library.getFunction(__snap_kernel32, "FindNextFileA")
+__snap_findClose = FFI.Library.getFunction(__snap_kernel32, "FindClose")
+
+task snapListEntries(dirPath, wantDirs) {
+    result = []
+    base = replace(str(dirPath), "\\", "/")
+    while endsWith(base, "/") { base = substr(base, 0, len(base) - 1) }
+    pattern = base + "/*"
+    buf = FFI.Memory.alloc(1024)
+    h = FFI.Call.call(__snap_findFirst, "ptr", pattern, buf)
+    valid = not (h == 0 or h == -1)
+    found = valid
+    while found {
+        attr = FFI.Memory.readByte(buf, 0) & 255
+        name = ""
+        i = 44
+        while i < 44 + 260 {
+            b = FFI.Memory.readByte(buf, i) & 255
+            when b == 0 { i = 400 } other { name = name + chr(b)  i = i + 1 }
+        }
+        isDir = (attr & 16) != 0
+        when name != "" and name != "." and name != ".." {
+            when (wantDirs and isDir) or (not wantDirs and not isDir) {
+                push(result, name)
+            }
+        }
+        more = FFI.Call.call(__snap_findNext, "int", h, buf)
+        when more == 0 { found = false }
+    }
+    when valid { FFI.Call.call(__snap_findClose, "int", h) }
+    FFI.Memory.free(buf)
+    give result
+}
+
+export task snapListDirs(dirPath) {
+    give await snapListEntries(dirPath, true)
+}
+
+# Prefer the Chromium build bundled with Playwright when present (same browser
+# the original Python app uses). Returns "" when no Playwright Chromium exists.
+export task snapFindPlaywrightChromium() {
+    roots = []
+    local = replace(snapEnv("LOCALAPPDATA"), "\\", "/")
+    when local != "" { push(roots, local + "/ms-playwright") }
+    userProfile = replace(snapEnv("USERPROFILE"), "\\", "/")
+    when userProfile != "" { push(roots, userProfile + "/AppData/Local/ms-playwright") }
+    pwPath = replace(snapEnv("PLAYWRIGHT_BROWSERS_PATH"), "\\", "/")
+    when pwPath != "" { push(roots, pwPath) }
+
+    candidates = []
+    get root in roots {
+        dirs = await snapListDirs(root)
+        get d in dirs {
+            when startsWith(d, "chromium-") {
+                p1 = root + "/" + d + "/chrome-win64/chrome.exe"
+                when File.exists(p1) { push(candidates, p1) }
+                p2 = root + "/" + d + "/chrome-win/chrome.exe"
+                when File.exists(p2) { push(candidates, p2) }
+            }
+        }
+    }
+    when len(candidates) == 0 { give "" }
+    sorted = sort(candidates)
+    give sorted[len(sorted) - 1]
+}
+
+export task snapListFiles(dirPath) {
+    give await snapListEntries(dirPath, false)
+}
+
+export task snapB64Decode(data) {
+    s = str(data)
+    s = replace(s, "\r", "")
+    s = replace(s, "\n", "")
+    s = replace(s, " ", "")
+    eq = indexOf(s, "=")
+    when eq != -1 { s = substr(s, 0, eq) }
+    s = replace(s, "+", "-")
+    s = replace(s, "/", "_")
+    when len(s) == 0 { give "" }
+    give b64url_decode(s)
+}
+
+export task snapRandom(lo, hi) {
+    a = floor(lo)
+    b = floor(hi)
+    when b < a {
+        t = a
+        a = b
+        b = t
+    }
+    when b <= a { give a }
+    give randint(a, b)
+}

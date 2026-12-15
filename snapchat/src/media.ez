@@ -1,0 +1,71 @@
+# ============================================================================
+# snapchat/src/media.ez — media selection and webcam Y4M frame preparation
+# ============================================================================
+
+use "image"
+use "snapchat/src/errors.ez"
+use "snapchat/src/util.ez"
+use "snapchat/src/selectors.ez"
+
+export model SnapMedia {
+    # Pick an image from media_dir, preferring ones used longest ago, and update
+    # state["media"][name] = today. Returns the image path.
+    static task pick(config, state, today = nil) {
+        day = today
+        when day == nil { day = snapToday() }
+        folder = config.mediaDir()
+        names = snapListFiles(folder)
+        valid = []
+        get name in names {
+            low = lower(name)
+            ok = false
+            get ext in SNAP_MEDIA_EXTS {
+                when endsWith(low, ext) { ok = true }
+            }
+            when ok { push(valid, name) }
+        }
+        when len(valid) == 0 {
+            throw SnapError("needs at least one image (.jpg, .jpeg, .png, .gif) in " + folder)
+        }
+
+        # Oldest used date wins; empty string means never used.
+        oldest = nil
+        get name in valid {
+            used = state.mediaUsed(name)
+            when oldest == nil or used < oldest { oldest = used }
+        }
+        pool = []
+        get name in valid {
+            when state.mediaUsed(name) == oldest { push(pool, name) }
+        }
+        choice = pool[snapRandom(0, len(pool) - 1)]
+        state.markMedia(choice, day)
+        give snapPathJoin(folder, choice)
+    }
+
+    # Render the picked image as logs/camera_frame.y4m for Chromium's
+    # --use-file-for-fake-video-capture using the pure-EZ GDI+ FFI image
+    # package (no Python/Pillow required).
+    static task prepareCameraFrame(config, state, logFn = nil) {
+        imgPath = SnapMedia.pick(config, state)
+        logs = config.logsDir()
+        snapMkdir(logs)
+        outPath = snapPathJoin(logs, "camera_frame.y4m")
+        try {
+            await Image.toY4M(imgPath, outPath, 406, 720, 30)
+        } catch (e) {
+            throw SnapError("camera_source 'image' could not render " + snapFileName(imgPath) + " as a webcam frame: " + str(e))
+        }
+        valid = false
+        try {
+            when File.exists(outPath) and File.size(outPath) > 32 { valid = true }
+        } catch (e2) { }
+        when not valid {
+            throw SnapError("camera_source 'image' did not produce a valid webcam frame for " + snapFileName(imgPath))
+        }
+        when typeOf(logFn) != "nil" {
+            try { logFn("  webcam image for this session: " + snapFileName(imgPath)) } catch (e3) { }
+        }
+        give outPath
+    }
+}

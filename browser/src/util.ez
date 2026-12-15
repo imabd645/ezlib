@@ -1,0 +1,155 @@
+# ============================================================================
+# browser/src/util.ez — Shared helpers: env, base64, paths, options, timeouts
+# ============================================================================
+
+use "browser/src/errors.ez"
+
+__util_msvcrt = FFI.Library.load("msvcrt.dll")
+__util_getenv = 0
+when typeOf(__util_msvcrt) != "nil" and __util_msvcrt != 0 {
+    __util_getenv = FFI.Library.getFunction(__util_msvcrt, "getenv")
+}
+
+# Environment variable or "" when unset.
+export task browserEnv(name) {
+    when __util_getenv == 0 { give "" }
+    v = FFI.Call.call(__util_getenv, "string", str(name))
+    when typeOf(v) == "string" { give v }
+    give ""
+}
+
+# Option lookup from an options dictionary (nil means "use default").
+export task browserOpt(options, key, fallback = nil) {
+    when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+        when has_key(options, key) {
+            when options[key] != nil { give options[key] }
+        }
+    }
+    give fallback
+}
+
+# Resolve a timeout from options: an options number is itself the timeout; a
+# dictionary uses "timeoutMs"; nil uses defaultMs. 0 disables the deadline.
+export task browserTimeout(options, defaultMs = 30000) {
+    t = typeOf(options)
+    when t == "integer" or t == "float" or t == "number" { give floor(options) }
+    when t == "dictionary" or t == "dict" {
+        when has_key(options, "timeoutMs") and options["timeoutMs"] != nil { give floor(options["timeoutMs"]) }
+    }
+    give defaultMs
+}
+
+# Decode standard Base64 (no whitespace/padding assumptions) to raw bytes as an
+# EZ string. b64url_decode understands the URL alphabet, so map +/ to -_ and
+# strip padding/whitespace first.
+export task browserB64Decode(data) {
+    s = str(data)
+    s = replace(s, "\r", "")
+    s = replace(s, "\n", "")
+    s = replace(s, " ", "")
+    s = replace(s, "\t", "")
+    # Trim any trailing padding; the native decoder stops at '='.
+    eq = indexOf(s, "=")
+    when eq != -1 { s = substr(s, 0, eq) }
+    s = replace(s, "+", "-")
+    s = replace(s, "/", "_")
+    when len(s) == 0 { give "" }
+    give b64url_decode(s)
+}
+
+export task browserPathJoin(a, b) {
+    left = str(a)
+    right = str(b)
+    while endsWith(left, "/") or endsWith(left, "\\") { left = substr(left, 0, len(left) - 1) }
+    while startsWith(right, "/") or startsWith(right, "\\") { right = substr(right, 1, len(right) - 1) }
+    when left == "" { give right }
+    when right == "" { give left }
+    give left + "/" + right
+}
+
+export task browserTempRoot() {
+    t = browserEnv("TEMP")
+    when t == "" { t = browserEnv("TMP") }
+    when t == "" { t = __process_cwd() }
+    t = replace(t, "\\", "/")
+    while endsWith(t, "/") { t = substr(t, 0, len(t) - 1) }
+    give t
+}
+
+export task browserRemoveDir(path) {
+    p = str(path)
+    when p == "" { give nil }
+    i = 0
+    while i < 10 {
+        try {
+            system("rmdir /s /q \"" + p + "\" >NUL 2>&1")
+        } catch (e) { }
+        try {
+            when not File.exists(p) { give nil }
+        } catch (e2) {
+            give nil
+        }
+        wait(100)
+        i = i + 1
+    }
+    give nil
+}
+
+# Quote one command-line argument for cmd.exe/start.
+export task browserQuoteArg(arg) {
+    s = str(arg)
+    when s == "" { give "\"\"" }
+    when indexOf(s, " ") != -1 or indexOf(s, "\t") != -1 or indexOf(s, "\"") != -1 {
+        give "\"" + s + "\""
+    }
+    give s
+}
+
+# Launches an executable detached via `start`, redirecting the child's
+# stdout/stderr to NUL so it does not hold the caller's console/pipe open.
+export task browserLaunchDetached(exePath, args) {
+    cmd = "start \"\" \"" + str(exePath) + "\" " + str(args) + " >NUL 2>&1"
+    give system(cmd)
+}
+
+export task browserFileExists(path) {
+    try { give File.exists(str(path)) } catch (e) { give false }
+}
+
+export task browserReadTextFile(path) {
+    try { give readFile(str(path)) } catch (e) { give nil }
+}
+
+export task browserSleep(ms) {
+    when ms > 0 { wait(ms) }
+    give nil
+}
+
+# Boolean truthiness used for waitForFunction results.
+# JSON literal for embedding in a JavaScript expression; nil becomes null.
+# Absolute native path for CDP file APIs (relative paths resolve against cwd).
+export task browserAbsPath(path) {
+    p = str(path)
+    when p == "" { give p }
+    isAbs = false
+    when indexOf(p, ":") != -1 or startsWith(p, "/") or startsWith(p, "\\") { isAbs = true }
+    when not isAbs { p = browserPathJoin(__process_cwd(), p) }
+    p = replace(p, "/", "\\")
+    give p
+}
+
+export task browserJson(value) {
+    when typeOf(value) == "nil" { give "null" }
+    give to_json(value)
+}
+
+export task browserTruthy(value) {
+    t = typeOf(value)
+    when t == "nil" { give false }
+    when t == "bool" { give value == true }
+    when t == "string" { give len(str(value)) > 0 }
+    when t == "integer" or t == "float" or t == "number" { give value != 0 }
+    when t == "array" { give len(value) > 0 }
+    when t == "dictionary" or t == "dict" { give len(keys(value)) > 0 }
+    give true
+}

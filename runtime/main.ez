@@ -15,3 +15,8 @@ export perf = PerfController()
 export stack = StackController()
 export sys = SysController()
 export info = InfoController()
+
+# Convenience: true when the current module is the main script, not imported.
+export task isMainModule() {
+    give await stack.isMainModule()
+}

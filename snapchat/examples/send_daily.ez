@@ -1,0 +1,20 @@
+# Daily snap send (skips friends already sent today).
+# Use from your project folder; suitable for Windows Task Scheduler:
+#   ez.exe C:\path\to\send_daily.ez
+
+use "snapchat"
+
+root = __process_cwd()
+client = await SnapClient.launch({"root": root})
+client.setLogger(|m| { out m })
+
+try {
+    result = await client.sendToFriends()
+    out "sent: " + to_json(result["sent"])
+    out "skipped: " + to_json(result["skipped"])
+    out "failed: " + to_json(result["failed"])
+    await client.close()
+} catch (e) {
+    out "snapchat error: " + str(e)
+    try { await client.close() } catch (e2) { }
+}

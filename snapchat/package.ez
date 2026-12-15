@@ -1,0 +1,21 @@
+{
+  "name": "snapchat",
+  "version": "0.1.0",
+  "description": "Playwright-style Snapchat Web automation for EZ built on the browser package: login sessions, friend chat search, camera snap capture, batch Send To recipient picker, chat photo upload, daily state, and failure diagnostics.",
+  "author": "Abdullah Masood",
+  "main": "main.ez",
+  "license": "MIT",
+  "keywords": [
+    "snapchat",
+    "snap",
+    "automation",
+    "browser",
+    "cdp",
+    "streak",
+    "web"
+  ],
+  "dependencies": {
+    "browser": "^0.1.1",
+    "image": "^0.1.0"
+  }
+}

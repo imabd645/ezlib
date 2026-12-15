@@ -1,7 +1,7 @@
 # gui — GUI Desktop Application Library for EZ
 
-> **Version:** 1.1  
-> **Import:** `use "gui"`  
+> **Version:** 1.2.1  
+> **Import:** `use "gui" as gui`  
 > **File:** `C:\ezlib\gui\main.ez`  
 > **Requires:** EZ GUI runtime built-ins
 
@@ -26,7 +26,7 @@
 ## Quick Start
 
 ```ez
-use "gui"
+use "gui" as gui
 
 win = gui.window("My App", 400, 300)
 
@@ -47,10 +47,10 @@ win.run()
 After `use "gui"`, a `gui` global dictionary provides the main entry points.
 
 ### `gui.window(title, width, height)` → `Window`
-Creates a new top-level window.
+Creates a new top-level window (exported package task; import with `use "gui" as gui`).
 
 ```ez
-use "gui"
+use "gui" as gui
 
 win = gui.window("My Application", 800, 600)
 win.show()
@@ -122,6 +122,15 @@ win.restore()                # Restore from min/max
 size = win.getSize()         # → [width, height]
 pos = win.getPos()           # → [x, y]
 ```
+
+Select an item (0-based) in the Nth dropdown created on the window:
+
+```ez
+win.selectDropdown(0, 2)   # first dropdown, third item
+```
+
+Use `gui.selectDropdownIndex("Window Title", comboIndex, itemIndex)` directly
+if you prefer a task call.
 
 ---
 
@@ -686,16 +695,21 @@ text = gui.getClipboard()
 ``
 
 ### Canvas & 2D Drawing
-You can now create a custom drawing surface using the .canvas() widget.
-``ez
+Create a custom drawing surface using `.canvas()`. Colors may be a name from
+`guiColors` or an `[r, g, b]` array.
+
+```ez
 c = win.canvas(400, 400)
 c.beginDraw()
 c.clear(255, 255, 255)
+c.clearColor([244, 247, 242])
 c.drawRect(10, 10, 100, 100, "blue")
 c.drawCircle(200, 200, 50, "red")
+c.drawLine(20, 20, 380, 300, [184, 184, 184], 2)   # thickness = radius
 c.drawText("Canvas Drawing", 50, 300, 24, "green")
+c.lockScroll()   # disable mouse-wheel scrolling so drawing stays visible
 c.endDraw()
-``
+```
 
 ### Mouse Events
 All widgets (including Canvas, Buttons, and standard panels) now support full mouse event tracking!

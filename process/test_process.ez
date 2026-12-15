@@ -1,0 +1,127 @@
+# ============================================================================
+# process/test_process.ez — tests for Process and Startup
+# ============================================================================
+
+use "env" as env
+use "fs" as fs
+use "process"
+
+passes = 0
+fails = 0
+task check(name, actual, expected) {
+    when str(actual) == str(expected) {
+        passes = passes + 1
+        out "  [PASS] " + name
+    } other {
+        fails = fails + 1
+        out "  [FAIL] " + name + " expected [" + str(expected) + "] got [" + str(actual) + "]"
+    }
+}
+task checkTrue(name, actual) { check(name, actual == true, true) }
+task hasText(name, haystack, needle) {
+    check(name, indexOf(str(haystack), str(needle)) != -1, true)
+}
+
+out "-- process --"
+
+# Basic shell run + capture
+r = await Process.run("echo hello process")
+check("shell exit code 0", r["exitCode"], 0)
+check("shell ok true", r["ok"], true)
+hasText("shell stdout captured", r["stdout"], "hello process")
+check("shell stderr empty", trim(str(r["stderr"])), "")
+checkTrue("pid > 0", r["pid"] > 0)
+
+# Non-zero exit code
+r2 = await Process.run("exit 7", {"shell": true})
+check("non-zero exit code preserved", r2["exitCode"], 7)
+check("non-zero ok false", r2["ok"], false)
+
+# stderr capture
+r3 = await Process.run("echo oops 1>&2")
+hasText("stderr captured", r3["stderr"], "oops")
+
+# Direct executable + args array
+who = "C:/Windows/System32/whoami.exe"
+r4 = await Process.run(who, {"args": []})
+check("direct executable exit 0", r4["exitCode"], 0)
+checkTrue("direct executable produced output", len(trim(str(r4["stdout"]))) > 0)
+
+# cwd + env
+base = replace(str(env.sys("TEMP", "")), "\\", "/")
+workDir = base + "/ez_process_test_" + str(__process_pid())
+fs.mkdirAll(workDir)
+r5 = await Process.run("echo %EZ_PROC_TEST_VAR% & cd", {"cwd": workDir, "env": {"EZ_PROC_TEST_VAR": "proc-env-ok"}})
+hasText("env variable applied", r5["stdout"], "proc-env-ok")
+hasText("cwd applied", lower(str(r5["stdout"])), lower(replace(workDir, "/", "\\")))
+
+# stdin input
+r6 = await Process.run("findstr \"^\"", {"input": "line-one" + chr(10) + "line-two" + chr(13) + chr(10)})
+hasText("stdin passed to process", r6["stdout"], "line-one")
+hasText("stdin second line", r6["stdout"], "line-two")
+
+# timeout kills process
+t0 = clock()
+r7 = await Process.run("ping -n 10 127.0.0.1", {"timeoutMs": 500})
+elapsed = clock() - t0
+check("timeout flagged", r7["timedOut"], true)
+check("timeout ok false", r7["ok"], false)
+checkTrue("timeout returned promptly", elapsed < 6000)
+
+# Background start / isRunning / wait
+proc = await Process.start("ping -n 3 127.0.0.1")
+checkTrue("background start has pid", proc.pid > 0)
+checkTrue("background process running", await proc.isRunning())
+immediate = await proc.wait(200)
+checkTrue("background wait timeout returns nil", immediate == nil)
+code = await proc.wait(8000)
+check("background process exits 0", code, 0)
+check("background not running after exit", await proc.isRunning(), false)
+outText = proc.stdout()
+hasText("background stdout readable", outText, "127.0.0.1")
+await proc.close()
+check("close cleans temp dir", proc.tempDir, "")
+
+# Background option in Process.run returns Process handle
+proc2 = await Process.run("ping -n 2 127.0.0.1", {"background": true})
+check("run background returns Process model", typeOf(proc2), "instance")
+await proc2.wait(6000)
+await proc2.close()
+
+# kill background process
+proc3 = await Process.start("ping -n 30 127.0.0.1")
+await proc3.wait(300)
+checkTrue("long process still running", await proc3.isRunning())
+killed = await proc3.kill()
+check("kill returns true", killed, true)
+check("killed process not running", await proc3.isRunning(), false)
+await proc3.close()
+
+# Command builder quoting
+line = await Startup.commandFor("C:/Program Files/My App/app.exe", ["--name", "hello world"])
+hasText("startup commandFor quotes exe", line, "\"C:/Program Files/My App/app.exe\"")
+hasText("startup commandFor quotes args", line, "\"hello world\"")
+
+# Startup registry add/get/list/remove (user scope, unique test name)
+out ""
+out "-- startup --"
+testName = "EZProcessTest_" + str(__process_pid())
+testCmd = "C:/Windows/System32/notepad.exe"
+added = await Startup.add(testName, testCmd, {"scope": "user"})
+check("Startup.add returns true", added, true)
+check("Startup.exists true", await Startup.exists(testName, {"scope": "user"}), true)
+check("Startup.get returns command", await Startup.get(testName, {"scope": "user"}), testCmd)
+allEntries = await Startup.list({"scope": "user"})
+checkTrue("Startup.list includes entry", has_key(allEntries, testName))
+removed = await Startup.remove(testName, {"scope": "user"})
+check("Startup.remove returns true", removed, true)
+check("Startup.exists false after remove", await Startup.exists(testName, {"scope": "user"}), false)
+
+fs.removeAll(workDir)
+
+out ""
+out "========================================"
+out " passed: " + str(passes) + "   failed: " + str(fails)
+out "========================================"
+when fails > 0 { exit(1) }
+exit(0)

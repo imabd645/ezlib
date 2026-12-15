@@ -1,0 +1,707 @@
+# ============================================================================
+# snapchat/src/client.ez — SnapClient high-level API
+# ============================================================================
+
+use "browser"
+use "snapchat/src/errors.ez"
+use "snapchat/src/util.ez"
+use "snapchat/src/selectors.ez"
+use "snapchat/src/config.ez"
+use "snapchat/src/state.ez"
+use "snapchat/src/media.ez"
+use "snapchat/src/js.ez"
+use "snapchat/src/ui.ez"
+
+export model SnapClient {
+    init(config, state, launchOptions) {
+        self.config = config
+        self.state = state
+        self.launchOptions = launchOptions
+        self.browser = nil
+        self.context = nil
+        self.page = nil
+        self.ui = nil
+        self.logFn = nil
+    }
+
+    # ── Launch / close ──────────────────────────────────────────────────────
+
+    static task launch(options = nil) {
+        opts = {}
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            opts = snapCopyDict(options)
+        }
+        root = snapOpt(opts, "root", nil)
+        configPath = snapOpt(opts, "configPath", nil)
+        when (root == nil or str(root) == "") and configPath != nil and str(configPath) != "" {
+            root = snapParentDir(str(configPath))
+        }
+        when root == nil or str(root) == "" { root = __process_cwd() }
+
+        cfg = await SnapConfig.load(root, configPath, opts)
+        state = await SnapState.load(cfg.statePath())
+        client = SnapClient(cfg, state, opts)
+        await client._startBrowser()
+        await client._gotoApp()
+        give client
+    }
+
+    static task open(options = nil) {
+        give await SnapClient.launch(options)
+    }
+
+    # One-time interactive login; saves the session in the persistent profile.
+    static task login(options = nil) {
+        opts = {}
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            opts = snapCopyDict(options)
+        }
+        opts["headless"] = false
+        client = await SnapClient.launch(opts)
+        status = await client.ui.waitForApp(20000)
+        when status == "ready" {
+            try { writeFile(client._loginMarkerPath(), "ok") } catch (e0) { }
+            out "Already logged in - your session is saved in " + client.config.profileDir()
+            try { await client.close() } catch (e) { }
+            give true
+        }
+        try { writeFile(client._loginMarkerPath(), "no") } catch (e1) { }
+        out "Log in to Snapchat in the browser window (including any 2FA / captcha)."
+        out "When your chat list is visible, come back here and press Enter..."
+        try { input() } catch (e) { }
+        status2 = await client.ui.waitForApp(180000)
+        ready = status2 == "ready"
+        try { writeFile(client._loginMarkerPath(), ready ? "ok" : "no") } catch (e3) { }
+        try { await client.close() } catch (e2) { }
+        when not ready {
+            throw SnapLoginError("still not logged in - finish logging in and run login again")
+        }
+        out "Login OK. Session saved in " + client.config.profileDir() + "."
+        give true
+    }
+
+    task _loginMarkerPath() {
+        give snapPathJoin(self.config.profileDir(), ".ez_logged_in")
+    }
+
+    task setLogger(logFn) {
+        self.logFn = logFn
+        when self.ui != nil { self.ui.setLogger(logFn) }
+        give self
+    }
+
+    task _log(message) {
+        when typeOf(self.logFn) != "nil" {
+            try { self.logFn(str(message)) } catch (e) { }
+        }
+        give nil
+    }
+
+    task _cameraLaunchArgs() {
+        args = []
+        source = lower(str(self.config.get("camera_source", "fake")))
+        when source == "real" {
+            give args
+        } other when source == "fake" {
+            push(args, "--use-fake-ui-for-media-stream")
+            push(args, "--use-fake-device-for-media-stream")
+            give args
+        } other when source == "image" {
+            frame = await SnapMedia.prepareCameraFrame(self.config, self.state, |msg| { self._log(msg) })
+            await self.state.save()
+            push(args, "--use-fake-ui-for-media-stream")
+            push(args, "--use-fake-device-for-media-stream")
+            push(args, "--use-file-for-fake-video-capture=" + frame)
+            give args
+        }
+        throw SnapError("unknown camera_source '" + source + "' (use 'fake', 'image' or 'real')")
+    }
+
+    task _startBrowser() {
+        profileDir = self.config.profileDir()
+        snapMkdir(profileDir)
+        headless = self.config.get("headless", false) == true
+
+        camArgs = await self._cameraLaunchArgs()
+        args = []
+        get a in camArgs { push(args, a) }
+        push(args, "--disable-blink-features=AutomationControlled")
+        push(args, "--start-maximized")
+        push(args, "--disable-session-crashed-bubble")
+        push(args, "--hide-crash-restore-bubble")
+
+        launchOpts = {
+            "headless": headless,
+            "userDataDir": profileDir,
+            "args": args
+        }
+        execPath = snapOpt(self.launchOptions, "executablePath", nil)
+        when typeOf(execPath) == "string" and execPath != "" {
+            launchOpts["executablePath"] = execPath
+        } other {
+            # Prefer Playwright's bundled Chromium (same browser the original
+            # Python app uses and the one Snapchat Web works reliably with) when
+            # a Playwright install is present; otherwise fall back to the
+            # browser package's normal Chrome/Edge detection.
+            pwExe = await snapFindPlaywrightChromium()
+            when pwExe != "" {
+                launchOpts["executablePath"] = pwExe
+            }
+        }
+        launchOpts["timeoutMs"] = floor(snapOpt(self.launchOptions, "launchTimeoutMs", 15000))
+        when headless {
+            launchOpts["viewport"] = {"width": 1440, "height": 900}
+        }
+
+        browser = nil
+        lastError = ""
+        attempt = 1
+        while attempt <= 2 and browser == nil {
+            try {
+                browser = await Browser.launch(launchOpts)
+            } catch (e) {
+                lastError = str(e)
+                when attempt < 2 { wait(3000) }
+                attempt = attempt + 1
+            }
+        }
+        when browser == nil {
+            throw SnapError("could not launch the browser: " + snapFirstLine(lastError))
+        }
+
+        ctxOpts = {"defaultTimeout": floor(self.config.get("default_timeout", 10000)), "reuseFirstPage": true}
+        when headless {
+            ctxOpts["viewport"] = {"width": 1440, "height": 900}
+        } other {
+            ctxOpts["viewport"] = false
+        }
+        context = nil
+        try {
+            # Use the persistent profile's DEFAULT context so the Snapchat login
+            # (cookies, localStorage, IndexedDB) is saved and reused across runs.
+            # browser.newContext() creates an isolated incognito-like context
+            # whose cookies vanish when the browser closes.
+            context = await browser.defaultContext(ctxOpts)
+        } catch (e2) {
+            try { await browser.close() } catch (ce) { }
+            throw SnapError("could not create a browser context: " + snapFirstLine(str(e2)))
+        }
+        # Grant camera/microphone permission for the web app origins (needed for
+        # camera_source "real"; harmless with the fake-device flags). Snapchat
+        # redirects web.snapchat.com to www.snapchat.com/web, so grant both.
+        origins = [snapOrigin(self.config.startUrl()), "https://www.snapchat.com", "https://web.snapchat.com", "https://accounts.snapchat.com"]
+        get o in origins {
+            try {
+                await context.grantPermissions(["videoCapture", "audioCapture"], o)
+            } catch (e3) { }
+        }
+
+        page = await context.newPage()
+        # Keep exactly one Snapchat tab: Chrome may have restored extra tabs
+        # from the profile's previous session (or a prior run). Close them all.
+        await self._closeExtraTabs(page.targetId)
+        # Install the in-page fetch/XHR response recorder before Snapchat loads
+        # so send confirmation also works when requests are handled by a
+        # Service Worker (where page-session Network events can be missed).
+        try { await context.addInitScript(snapJsInstallNetHook()) } catch (eHook) { }
+        page.setDefaultTimeout(floor(self.config.get("default_timeout", 10000)))
+
+        # Snapchat rejects the HeadlessChrome user agent with "Browser not
+        # supported", so present a normal Chrome user agent matching the
+        # actual browser version (e.g. Chrome/145.0.7632.6 for Playwright
+        # Chromium 145). This is applied via CDP before navigating.
+        try {
+            info = await browser.version()
+            product = str(snapOpt(info, "product", "Chrome"))
+            product = replace(product, "HeadlessChrome", "Chrome")
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " + product + " Safari/537.36"
+            await page.setUserAgent(ua)
+        } catch (e4) { }
+
+        self.browser = browser
+        self.context = context
+        self.page = page
+        self.ui = SnapUI(page)
+        self.ui.setLogger(self.logFn)
+        give self
+    }
+
+    task _closeExtraTabs(keepTargetId) {
+        try {
+            res = await self.browser.connection.command("Target.getTargets", {}, nil, 5000)
+            infos = []
+            when (typeOf(res) == "dictionary" or typeOf(res) == "dict") and has_key(res, "targetInfos") {
+                infos = res["targetInfos"]
+            }
+            get ti in infos {
+                when str(snapOpt(ti, "type", "")) == "page" {
+                    tid = str(snapOpt(ti, "targetId", ""))
+                    when tid != "" and tid != str(keepTargetId) {
+                        try {
+                            await self.browser.connection.command("Target.closeTarget", {"targetId": tid}, nil, 3000)
+                        } catch (ec) { }
+                    }
+                }
+            }
+        } catch (e0) { }
+        give nil
+    }
+
+    task _gotoApp() {
+        url = self.config.startUrl()
+        try {
+            await self.page.goto(url, {"waitUntil": "domcontentloaded", "timeoutMs": 60000})
+        } catch (e) {
+            throw SnapError("could not open " + url + ": " + snapFirstLine(str(e)))
+        }
+        # Chrome's session restore can open extra tabs asynchronously right
+        # after launch; close everything except our Snapchat tab now too.
+        try { await self._closeExtraTabs(self.page.targetId) } catch (e5) { }
+        wait(150)
+        try { await self._closeExtraTabs(self.page.targetId) } catch (e6) { }
+        give self
+    }
+
+    task gotoApp() {
+        await self._gotoApp()
+        give self
+    }
+
+    task _relaunch() {
+        try { await self.browser.close() } catch (e) { }
+        wait(500)
+        await self._startBrowser()
+        await self._gotoApp()
+        give self
+    }
+
+    task close() {
+        when self.browser != nil {
+            try { await self.browser.close() } catch (e) { }
+        }
+        self.browser = nil
+        self.context = nil
+        self.page = nil
+        self.ui = nil
+        give nil
+    }
+
+    task ensureReady(timeoutMs = 45000) {
+        status = await self.ui.waitForApp(timeoutMs)
+        when status == "login" {
+            throw SnapLoginError("Not logged in. Run SnapClient.login once first.")
+        }
+        when status == "unknown" {
+            self._log("Could not confirm login state; trying anyway...")
+        }
+        give status
+    }
+
+    # ── Status / inspect / diagnostics ──────────────────────────────────────
+
+    task statusDict() {
+        today = snapToday()
+        loggedIn = false
+        when self.ui != nil {
+            # Check the live page when a browser session is open.
+            try {
+                st = await self.ui.pageState()
+                when st == "ready" { loggedIn = true }
+            } catch (e) { loggedIn = false }
+        } other {
+            # Without a browser, trust the marker written by a confirmed login
+            # (profile/Default existing alone does NOT mean logged in).
+            try {
+                marker = readFile(self._loginMarkerPath())
+                when trim(str(marker)) == "ok" and File.exists(snapPathJoin(self.config.profileDir(), "Default")) {
+                    loggedIn = true
+                }
+            } catch (e2) { loggedIn = false }
+        }
+        give {
+            "configPath": self.config.path,
+            "root": self.config.root,
+            "friends": self.config.friends(),
+            "mode": self.config.get("mode", "camera"),
+            "camera_source": self.config.get("camera_source", "fake"),
+            "batch": self.config.get("batch", true),
+            "caption": self.config.get("caption", ""),
+            "headless": self.config.get("headless", false),
+            "schedule_time": self.config.get("schedule_time", "09:00"),
+            "interval_min": self.config.get("interval_min", 5),
+            "loggedIn": loggedIn,
+            "profileDir": self.config.profileDir(),
+            "sentToday": self.state.sentOn(today),
+            "statePath": self.state.path
+        }
+    }
+
+    task _timestamp() {
+        give DateTime().format("%Y%m%d_%H%M%S")
+    }
+
+    task saveFailure(tag) {
+        shotDir = self.config.screenshotsDir()
+        logs = self.config.logsDir()
+        snapMkdir(shotDir)
+        snapMkdir(logs)
+        safe = snapSanitizeTag(tag)
+        ts = self._timestamp()
+        shotPath = snapPathJoin(shotDir, "fail_" + safe + "_" + ts + ".png")
+        savedShot = ""
+        try {
+            await self.page.screenshot({"path": shotPath, "timeoutMs": 5000})
+            savedShot = shotPath
+        } catch (e) { savedShot = "" }
+        # Save a compact visible-element dump for selector tuning.
+        try {
+            items = await self.page.evaluate(snapJsElementDump())
+            dumpPath = snapPathJoin(logs, "fail_" + safe + "_" + ts + "_elements.json")
+            writeFile(dumpPath, to_json(items))
+        } catch (e2) { }
+        give savedShot
+    }
+
+    # Dump screenshot + visible elements + DOM to logs/ and screenshots/.
+    task inspect(tag = "manual") {
+        shotDir = self.config.screenshotsDir()
+        logs = self.config.logsDir()
+        snapMkdir(shotDir)
+        snapMkdir(logs)
+        safe = snapSanitizeTag(tag)
+        ts = self._timestamp()
+        result = {}
+        shotPath = snapPathJoin(shotDir, "inspect_" + safe + "_" + ts + ".png")
+        try {
+            await self.page.screenshot({"path": shotPath})
+            result["screenshot"] = shotPath
+        } catch (e) { result["screenshot"] = "" }
+        elemPath = snapPathJoin(logs, "inspect_" + safe + "_" + ts + "_elements.json")
+        try {
+            items = await self.page.evaluate(snapJsElementDump())
+            writeFile(elemPath, to_json(items))
+            result["elements"] = elemPath
+        } catch (e2) { result["elements"] = "" }
+        domPath = snapPathJoin(logs, "inspect_" + safe + "_" + ts + "_dom.html")
+        try {
+            writeFile(domPath, str(await self.page.content()))
+            result["dom"] = domPath
+        } catch (e3) { result["dom"] = "" }
+        result["url"] = ""
+        try { result["url"] = str(await self.page.url()) } catch (e4) { }
+        result["title"] = ""
+        try { result["title"] = str(await self.page.title()) } catch (e5) { }
+        give result
+    }
+
+    # ── Sending ─────────────────────────────────────────────────────────────
+
+    task _markSentEvery(friends, today) {
+        get f in friends { self.state.markSent(today, f) }
+        await self.state.save()
+        give nil
+    }
+
+    # Send one snap to one open chat using the configured mode.
+    task _sendOpenChat(friend, expected, today) {
+        mode = lower(str(self.config.get("mode", "camera")))
+        when mode == "upload" {
+            mediaPath = await SnapMedia.pick(self.config, self.state, today)
+            await self.ui.sendChatPhoto(mediaPath)
+            await self.state.save()
+            give nil
+        } other when mode == "camera" {
+            caption = str(self.config.get("caption", ""))
+            await self.ui.sendCameraSnap(caption, expected, friend)
+            give nil
+        }
+        throw SnapError("unknown mode '" + mode + "' (use 'camera' or 'upload')")
+    }
+
+    # Send a snap to one friend right now, ignoring the daily-sent skip.
+    task sendToFriend(friend, options = nil) {
+        name = trim(str(friend))
+        when name == "" { throw SnapError("sendToFriend needs a non-empty friend name") }
+        runCfg = self.config.clone().applyOptions(options)
+        self.config = runCfg
+        when self.ui != nil { self.ui.setLogger(self.logFn) }
+        await self.ensureReady(45000)
+        today = snapToday()
+        row = await self.ui.openChat(name)
+        expected = row
+        when expected == "" { expected = name }
+        await self._sendOpenChat(name, expected, today)
+        self.state.markSent(today, name)
+        await self.state.save()
+        self._log("  done: " + name)
+        give true
+    }
+
+    # Send now regardless of state; convenience alias.
+    task sendNow(friend, options = nil) {
+        give await self.sendToFriend(friend, options)
+    }
+
+    # Daily-aware bulk send: skips friends already sent today (unless force),
+    # supports one-snap batch sending, per-friend fallback, camera relaunch
+    # retries, random delays and dry runs.
+    task sendToFriends(friendsArg = nil, options = nil) {
+        runCfg = self.config.clone().applyOptions(options)
+        self.config = runCfg
+        when self.ui != nil { self.ui.setLogger(self.logFn) }
+
+        friends = []
+        raw = friendsArg
+        when raw != nil and typeOf(raw) == "string" { raw = [raw] }
+        when typeOf(raw) != "array" { raw = runCfg.friends() }
+        get f in raw {
+            name = trim(str(f))
+            when name != "" {
+                exists = false
+                get e in friends { when lower(e) == lower(name) { exists = true } }
+                when not exists { push(friends, name) }
+            }
+        }
+        when len(friends) == 0 {
+            throw SnapError("No friends configured. Add names/usernames to \"friends\" in config.json.")
+        }
+
+        force = snapOpt(options, "force", false) == true
+        dryRun = snapOpt(options, "dryRun", false) == true
+        debug = snapOpt(options, "debug", false) == true
+        noBatch = snapOpt(options, "noBatch", false) == true
+        today = snapToday()
+
+        todo = []
+        skipped = []
+        get f in friends {
+            when not force and await self.state.isSent(today, f) {
+                push(skipped, f)
+            } other {
+                push(todo, f)
+            }
+        }
+        when len(skipped) > 0 {
+            self._log("Already sent today (use force to resend): " + join(skipped, ", "))
+        }
+        when len(todo) == 0 {
+            self._log("Nothing to do - everyone on the list already got today's snap.")
+            give {"processed": 0, "sent": [], "failed": [], "skipped": skipped, "dryRun": dryRun}
+        }
+
+        cameraMode = lower(str(runCfg.get("mode", "camera"))) == "camera"
+        batchOk = runCfg.get("batch", true) == true and not noBatch
+        maxLaunches = 1
+        when not dryRun { maxLaunches = 3 }
+
+        pending = []
+        get t in todo { push(pending, t) }
+        failed = []
+        sentNames = []
+        processed = 0
+        launchNo = 1
+
+        while len(pending) > 0 and launchNo <= maxLaunches {
+            when launchNo > 1 {
+                await self._relaunch()
+            }
+            await self.ensureReady(45000)
+            cameraRetry = []
+
+            haveVideo = true
+            when cameraMode and not dryRun {
+                haveVideo = await self.ui.hasVideoDevice()
+            }
+            when cameraMode and not dryRun and not haveVideo {
+                self._log("[launch " + str(launchNo) + "/" + str(maxLaunches) + "] no webcam device in this browser session - relaunching")
+                get p in pending { push(cameraRetry, p) }
+                pending = []
+            } other {
+                queue = []
+                get q in pending { push(queue, q) }
+                pending = []
+
+                useBatch = batchOk and cameraMode and not dryRun and len(queue) > 1
+                when useBatch {
+                    self._log("batch: one snap for " + str(len(queue)) + " friends -> " + join(queue, ", "))
+                    try {
+                        await self.ui.sendBatch(str(runCfg.get("caption", "")), queue)
+                        await self._markSentEvery(queue, today)
+                        get q in queue { push(sentNames, q) }
+                        processed = processed + len(queue)
+                        queue = []
+                    } catch (SnapCameraError ce) {
+                        self._log("  camera problem in this browser session (" + str(ce) + ") - will retry in a fresh browser")
+                        get q in queue { push(cameraRetry, q) }
+                        queue = []
+                    } catch (e) {
+                        self._log("  batch send could not be completed (" + snapFirstLine(str(e)) + ") - switching to one snap per friend")
+                        batchOk = false
+                        try { await self.saveFailure("batch") } catch (e2) { }
+                        get q in queue { push(cameraRetry, q) }
+                        queue = []
+                    }
+                }
+
+                idx = 0
+                while idx < len(queue) {
+                    friend = str(queue[idx])
+                    self._log("[" + str(idx + 1) + "/" + str(len(queue)) + "] " + friend)
+                    stopQueue = false
+                    try {
+                        row = await self.ui.openChat(friend)
+                        when dryRun {
+                            self._log("  dry run OK - not sending")
+                            processed = processed + 1
+                        } other {
+                            expected = row
+                            when expected == "" { expected = friend }
+                            await self._sendOpenChat(friend, expected, today)
+                            self.state.markSent(today, friend)
+                            await self.state.save()
+                            push(sentNames, friend)
+                            processed = processed + 1
+                            self._log("  done: " + friend)
+                        }
+                    } catch (SnapCameraError ce2) {
+                        self._log("  camera problem in this browser session (" + str(ce2) + ") - will retry in a fresh browser")
+                        push(cameraRetry, friend)
+                        when launchNo >= maxLaunches {
+                            push(failed, friend)
+                        }
+                    } catch (e3) {
+                        self._log("  FAILED " + friend + ": " + str(e3))
+                        try { await self.saveFailure(friend) } catch (e4) { }
+                        push(failed, friend)
+                        closed = false
+                        try { closed = self.page.isClosed() } catch (e5) { closed = true }
+                        when closed {
+                            self._log("  browser closed - remaining friends will retry in a new browser")
+                            left = idx + 1
+                            while left < len(queue) {
+                                push(cameraRetry, str(queue[left]))
+                                left = left + 1
+                            }
+                            stopQueue = true
+                        }
+                    }
+
+                    # Delay between friends (not after the last one, not dry run).
+                    when not dryRun and not stopQueue and idx < len(queue) - 1 {
+                        lo = num(str(runCfg.get("min_delay_sec", 4))) * 1000
+                        hi = num(str(runCfg.get("max_delay_sec", 9))) * 1000
+                        ms = snapRandom(lo, hi)
+                        self._log("  waiting " + str(floor(ms / 100) / 10) + "s before the next friend...")
+                        try { await self.page.waitForTimeout(ms) } catch (e6) { stopQueue = true }
+                    }
+                    when stopQueue { idx = len(queue) } other { idx = idx + 1 }
+                }
+            }
+
+            when len(cameraRetry) > 0 {
+                when launchNo < maxLaunches {
+                    pending = []
+                    get c in cameraRetry { push(pending, c) }
+                    # remove entries that also ended up in failed during final launch
+                    self._log("retrying " + join(cameraRetry, ", ") + " in a fresh browser (launch " + str(launchNo + 1) + "/" + str(maxLaunches) + ")...")
+                    launchNo = launchNo + 1
+                    wait(2000)
+                } other {
+                    get c in cameraRetry {
+                        exists = false
+                        get ff in failed { when lower(str(ff)) == lower(str(c)) { exists = true } }
+                        when not exists { push(failed, c) }
+                    }
+                }
+            } other {
+                # No retry queue: if pending was emptied, the launch loop ends.
+                when launchNo > maxLaunches { launchNo = launchNo + 1 }
+            }
+
+            # Safety: if nothing is pending, exit the launch loop.
+            when len(pending) == 0 and launchNo <= maxLaunches {
+                # Still may need another launch only when cameraRetry was moved to pending.
+                # At this point pending is non-empty iff we assigned it above.
+            }
+            when len(pending) == 0 { launchNo = maxLaunches + 1 }
+        }
+
+        when len(pending) > 0 {
+            get p in pending { push(failed, p) }
+        }
+
+        # Deduplicate failed preserving order.
+        uniqueFailed = []
+        get f in failed {
+            exists = false
+            get u in uniqueFailed { when lower(str(u)) == lower(str(f)) { exists = true } }
+            when not exists { push(uniqueFailed, f) }
+        }
+
+        when debug and len(uniqueFailed) > 0 {
+            self._log("Debug: browser stays open for 90s so you can look at it...")
+            try { await self.page.waitForTimeout(90000) } catch (e7) { }
+        }
+
+        when len(uniqueFailed) > 0 {
+            self._log("Finished with " + str(len(uniqueFailed)) + " failure(s): " + join(uniqueFailed, ", "))
+        } other {
+            self._log("Finished: " + str(processed) + " friend(s) processed.")
+        }
+        give {"processed": processed, "sent": sentNames, "failed": uniqueFailed, "skipped": skipped, "dryRun": dryRun}
+    }
+
+    # Send a snap now, then every intervalSec seconds (until stopFile appears
+    # or count cycles complete). Each cycle forces a send (ignores daily skip).
+    task repeatSend(friendsArg = nil, intervalSec = 300, count = 0, options = nil) {
+        opts = {}
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            opts = snapCopyDict(options)
+        }
+        opts["force"] = true
+        stopFile = snapOpt(opts, "stopFile", nil)
+        when stopFile == nil or str(stopFile) == "" {
+            stopFile = snapPathJoin(self.config.logsDir(), "repeat.stop")
+        }
+        stopFile = str(stopFile)
+        try { when File.exists(stopFile) { File.remove(stopFile) } } catch (e) { }
+
+        cycle = 0
+        hadFailure = false
+        while true {
+            try {
+                when File.exists(stopFile) {
+                    File.remove(stopFile)
+                    self._log("repeat: stop requested - exiting after " + str(cycle) + " cycle(s)")
+                    give {"cycles": cycle, "failed": hadFailure}
+                }
+            } catch (e2) { }
+            cycle = cycle + 1
+            self._log("===== repeat: cycle " + str(cycle) + " =====")
+            try {
+                result = await self.sendToFriends(friendsArg, opts)
+                when len(result["failed"]) > 0 { hadFailure = true }
+            } catch (e3) {
+                hadFailure = true
+                self._log("repeat: cycle " + str(cycle) + " failed: " + str(e3))
+            }
+            self._log("repeat: cycle " + str(cycle) + " finished")
+            when count > 0 and cycle >= count {
+                self._log("repeat: reached count " + str(count) + " - done")
+                give {"cycles": cycle, "failed": hadFailure}
+            }
+            deadline = clock() + intervalSec * 1000
+            while clock() < deadline {
+                stop = false
+                try { stop = File.exists(stopFile) } catch (e4) { stop = false }
+                when stop {
+                    try { File.remove(stopFile) } catch (e5) { }
+                    self._log("repeat: stop requested - exiting after " + str(cycle) + " cycle(s)")
+                    give {"cycles": cycle, "failed": hadFailure}
+                }
+                wait(500)
+            }
+        }
+        give {"cycles": cycle, "failed": hadFailure}
+    }
+}

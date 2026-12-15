@@ -1,0 +1,229 @@
+# ============================================================================
+# browser/src/cdp.ez — Chrome DevTools Protocol transport
+# ============================================================================
+#
+# CdpConnection owns one browser-level WebSocket (the /devtools/browser/...
+# endpoint). CdpSession is a flattened target session created by
+# Target.attachToTarget(flatten: true); commands and events carry its
+# sessionId. Events are queued while a command response is being awaited and
+# flushed once the response arrives, so user event callbacks can safely issue
+# further CDP commands.
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+
+export model CdpConnection {
+    init(ws) {
+        self._ws = ws
+        self._nextId = 0
+        self._sessions = {}
+        self._handlers = {}
+        self._pending = []
+        self._closed = false
+    }
+
+    static task connect(url, timeoutMs = 10000) {
+        try {
+            ws = await ws_connect(str(url), {"timeoutMs": timeoutMs})
+            give CdpConnection(ws)
+        } catch (e) {
+            throw BrowserError("Could not connect to CDP endpoint " + str(url) + ": " + str(e))
+        }
+    }
+
+    task isOpen() {
+        when self._ws == nil { give false }
+        give self._ws.isOpen()
+    }
+
+    task _registerSession(session) {
+        self._sessions[session.sessionId] = session
+        give session
+    }
+
+    task _unregisterSession(sessionId) {
+        when has_key(self._sessions, sessionId) { dictRemove(self._sessions, sessionId) }
+        give nil
+    }
+
+    # Browser-level CDP event handler (for events without a sessionId).
+    task on(method, handler) {
+        when not has_key(self._handlers, method) { self._handlers[method] = [] }
+        push(self._handlers[method], handler)
+        give handler
+    }
+
+    # Fire a command without waiting for its response. Used for freeing object
+    # handles and for answering dialogs from inside an event callback.
+    task sendNoWait(method, params = nil, sessionId = nil) {
+        when params == nil { params = {} }
+        self._nextId = self._nextId + 1
+        msg = {"id": self._nextId, "method": str(method), "params": params}
+        when sessionId != nil { msg["sessionId"] = sessionId }
+        try {
+            # Native ws.send starts the write immediately; the future completes
+            # when the event loop runs, which the next awaited command does.
+            self._ws.send(to_json(msg))
+        } catch (e) { }
+        give self._nextId
+    }
+
+    task command(method, params = nil, sessionId = nil, timeoutMs = 30000) {
+        when params == nil { params = {} }
+        self._nextId = self._nextId + 1
+        id = self._nextId
+        msg = {"id": id, "method": str(method), "params": params}
+        when sessionId != nil { msg["sessionId"] = sessionId }
+        try {
+            await self._ws.send(to_json(msg))
+        } catch (e) {
+            throw BrowserError("CDP send failed for " + str(method) + ": " + str(e))
+        }
+
+        while true {
+            when self._ws == nil { throw BrowserError("CDP connection is closed") }
+            # Await the frame directly: the VM suspends and the event loop runs
+            # normally. (A per-command waitAsync timer would keep the event
+            # loop retained until it fired, delaying process exit.)
+            frame = await self._ws.recv()
+            when frame == nil { throw BrowserError("CDP connection closed while waiting for " + str(method)) }
+            text = str(frame["data"])
+            parsed = nil
+            try { parsed = parse_json(text) } catch (pe) { }
+            when typeOf(parsed) != "dictionary" and typeOf(parsed) != "dict" {
+                skip
+            }
+
+            when has_key(parsed, "id") and parsed["id"] == id {
+                # Deliver every event received before the response now that no
+                # receive loop is active (callbacks may issue new commands).
+                self._flushAll()
+                when has_key(parsed, "error") {
+                    err = parsed["error"]
+                    emsg = "Unknown CDP error"
+                    when has_key(err, "message") { emsg = str(err["message"]) }
+                    ecode = -1
+                    when has_key(err, "code") { ecode = floor(err["code"]) }
+                    throw CDPError(emsg, ecode, str(method))
+                }
+                result = nil
+                when has_key(parsed, "result") { result = parsed["result"] }
+                give result
+            }
+
+            when has_key(parsed, "method") {
+                evParams = {}
+                when has_key(parsed, "params") and parsed["params"] != nil { evParams = parsed["params"] }
+                sid = nil
+                when has_key(parsed, "sessionId") { sid = parsed["sessionId"] }
+                self._handleEvent(str(parsed["method"]), evParams, sid)
+            }
+        }
+    }
+
+    task _handleEvent(method, params, sessionId) {
+        when sessionId != nil and has_key(self._sessions, sessionId) {
+            self._sessions[sessionId]._dispatch(method, params)
+            give nil
+        }
+        when has_key(self._handlers, method) {
+            push(self._pending, {"method": method, "params": params})
+        }
+        give nil
+    }
+
+    task _flushAll() {
+        when len(self._pending) > 0 {
+            batch = self._pending
+            self._pending = []
+            get ev in batch {
+                m = ev["method"]
+                p = ev["params"]
+                when has_key(self._handlers, m) {
+                    get h in self._handlers[m] {
+                        try { h(p) } catch (e) { }
+                    }
+                }
+            }
+        }
+        get sid in keys(self._sessions) {
+            try { self._sessions[sid]._flush() } catch (e) { }
+        }
+        give nil
+    }
+
+    task close() {
+        self._closed = true
+        when self._ws != nil {
+            try { self._ws.close(1000, "bye") } catch (e) { }
+        }
+        self._ws = nil
+        self._sessions = {}
+        self._pending = []
+        give nil
+    }
+}
+
+export model CdpSession {
+    init(connection, sessionId) {
+        self.connection = connection
+        self.sessionId = sessionId
+        self._handlers = {}
+        self._immediate = {}
+        self._pending = []
+        connection._registerSession(self)
+    }
+
+    task command(method, params = nil, timeoutMs = 30000) {
+        give self.connection.command(method, params, self.sessionId, timeoutMs)
+    }
+
+    task sendNoWait(method, params = nil) {
+        give self.connection.sendNoWait(method, params, self.sessionId)
+    }
+
+    # Queue an event handler for delivery after the current command returns.
+    task on(method, handler) {
+        when not has_key(self._handlers, method) { self._handlers[method] = [] }
+        push(self._handlers[method], handler)
+        give handler
+    }
+
+    # Internal handler invoked immediately while the receive loop is active.
+    # It must not issue blocking commands (sendNoWait is safe).
+    task onImmediate(method, handler) {
+        self._immediate[method] = handler
+        give handler
+    }
+
+    task _dispatch(method, params) {
+        when has_key(self._immediate, method) {
+            try { self._immediate[method](params) } catch (e) { }
+        }
+        when has_key(self._handlers, method) or has_key(self._handlers, "*") {
+            push(self._pending, {"method": method, "params": params})
+        }
+        give nil
+    }
+
+    task _flush() {
+        when len(self._pending) == 0 { give nil }
+        batch = self._pending
+        self._pending = []
+        get ev in batch {
+            m = ev["method"]
+            p = ev["params"]
+            when has_key(self._handlers, m) {
+                get h in self._handlers[m] {
+                    try { h(p) } catch (e) { }
+                }
+            }
+            when has_key(self._handlers, "*") {
+                get h in self._handlers["*"] {
+                    try { h({"method": m, "params": p}) } catch (e) { }
+                }
+            }
+        }
+        give nil
+    }
+}

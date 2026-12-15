@@ -20,4 +20,30 @@ export model StackController {
     task setMaxDepth(depth) {
         give __vm_set_max_recursion_depth(depth)
     }
+
+    # Find the first non-call frame: "<main>" when run directly, or
+    # "<module path>" when this file was loaded with `use`.
+    task _entryFrame() {
+        st = __stack_trace()
+        get f in st {
+            fn = str(f["function"])
+            when startsWith(fn, "<") { give f }
+        }
+        give nil
+    }
+
+    # True when the currently executing top-level script is the main script
+    # (direct `ez script.ez`), false when it was imported with `use`.
+    task isMainModule() {
+        f = await self._entryFrame()
+        when f == nil { give false }
+        give startsWith(str(f["function"]), "<main")
+    }
+
+    # File path of the current top-level script/module frame.
+    task moduleFile() {
+        f = await self._entryFrame()
+        when f == nil { give "" }
+        give str(f["file"])
+    }
 }

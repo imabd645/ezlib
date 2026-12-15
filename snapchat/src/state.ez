@@ -1,0 +1,98 @@
+# ============================================================================
+# snapchat/src/state.ez — daily sent history and media rotation state
+# ============================================================================
+
+use "snapchat/src/errors.ez"
+use "snapchat/src/util.ez"
+
+export model SnapState {
+    init(path, data) {
+        self.path = path
+        self.data = data
+    }
+
+    static task load(path) {
+        p = replace(str(path), "\\", "/")
+        data = {"sent": {}, "media": {}}
+        when File.exists(p) {
+            try {
+                parsed = parse_json(readFile(p))
+                when typeOf(parsed) == "dictionary" or typeOf(parsed) == "dict" {
+                    when has_key(parsed, "sent") and (typeOf(parsed["sent"]) == "dictionary" or typeOf(parsed["sent"]) == "dict") {
+                        data["sent"] = parsed["sent"]
+                    }
+                    when has_key(parsed, "media") and (typeOf(parsed["media"]) == "dictionary" or typeOf(parsed["media"]) == "dict") {
+                        data["media"] = parsed["media"]
+                    }
+                }
+            } catch (e) { }
+        }
+        give SnapState(p, data)
+    }
+
+    task save() {
+        sent = self.data["sent"]
+        sortedDays = sort(keys(sent))
+        while len(sortedDays) > 60 {
+            dictRemove(sent, sortedDays[0])
+            kept = []
+            i = 1
+            while i < len(sortedDays) {
+                push(kept, sortedDays[i])
+                i = i + 1
+            }
+            sortedDays = kept
+        }
+        parent = snapParentDir(self.path)
+        when parent != "" { snapMkdir(parent) }
+        writeFile(self.path, to_json(self.data))
+        give self
+    }
+
+    task sentOn(day) {
+        sent = self.data["sent"]
+        when has_key(sent, str(day)) {
+            val = sent[str(day)]
+            when typeOf(val) == "array" { give val }
+        }
+        give []
+    }
+
+    task isSent(day, friend) {
+        wanted = lower(str(friend))
+        get name in self.sentOn(day) {
+            when lower(str(name)) == wanted { give true }
+        }
+        give false
+    }
+
+    task markSent(day, friend) {
+        key = str(day)
+        sent = self.data["sent"]
+        listForDay = []
+        when has_key(sent, key) {
+            existing = sent[key]
+            when typeOf(existing) == "array" { listForDay = existing }
+        }
+        wanted = lower(str(friend))
+        found = false
+        get name in listForDay {
+            when lower(str(name)) == wanted { found = true }
+        }
+        when not found { push(listForDay, str(friend)) }
+        sent[key] = listForDay
+        give self
+    }
+
+    task mediaUsed(name) {
+        media = self.data["media"]
+        when has_key(media, str(name)) { give str(media[str(name)]) }
+        give ""
+    }
+
+    task markMedia(name, day) {
+        media = self.data["media"]
+        media[str(name)] = str(day)
+        give self
+    }
+}

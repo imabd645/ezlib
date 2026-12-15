@@ -1,0 +1,12 @@
+# ============================================================================
+# process/src/errors.ez — typed errors
+# ============================================================================
+
+export model ProcessError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "ProcessError: " + str(self.message) }
+}

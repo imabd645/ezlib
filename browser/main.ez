@@ -1,0 +1,68 @@
+# ============================================================================
+# browser — Playwright-style Chromium automation for EZ over CDP
+#
+#   use "browser"
+#
+#   browser = await Browser.launch({"headless": true})
+#   context = await browser.newContext()
+#   page = await context.newPage()
+#   await page.goto("https://example.com")
+#   out await page.title()
+#   await page.locator("input[name=q]").fill("EZ language")
+#   await page.locator("input[name=q]").press("Enter")
+#   await browser.close()
+#
+# Modular layout:
+#   src/errors.ez    typed exception hierarchy
+#   src/util.ez      env, base64, paths, option/timeout helpers, detached launch
+#   src/js.ez        in-page selector/action helper library
+#   src/cdp.ez       CdpConnection / CdpSession (JSON-RPC over native ws_connect)
+#   src/launcher.ez  Chromium executable discovery, launch args, endpoint resolve
+#   src/browser.ez   Browser (launch/connect) and BrowserContext
+#   src/page.ez      Page: navigation, evaluate, DOM actions, screenshots, PDF
+#   src/locator.ez   Locator: lazy, auto-waiting element queries/actions
+#   src/element.ez   ElementHandle: live DOM node via CDP objectId
+#   src/input.ez     Keyboard and Mouse via CDP Input domain
+#   src/dialog.ez    Dialog wrapper (accept/dismiss, prompts)
+# ============================================================================
+
+use "src/errors.ez"
+use "src/util.ez"
+use "src/js.ez"
+use "src/cdp.ez"
+use "src/dialog.ez"
+use "src/input.ez"
+use "src/element.ez"
+use "src/locator.ez"
+use "src/page.ez"
+use "src/launcher.ez"
+use "src/browser.ez"
+
+export BrowserError
+export LaunchError
+export CDPError
+export NavigationError
+export BrowserTimeoutError
+export ElementNotFoundError
+export EvaluationError
+export TargetClosedError
+
+export Browser
+export BrowserContext
+export Page
+export Locator
+export ElementHandle
+export Keyboard
+export Mouse
+export Dialog
+export CdpConnection
+export CdpSession
+
+# Convenience wrappers for the common entry points.
+export task launchBrowser(options = nil) {
+    give Browser.launch(options)
+}
+
+export task connectBrowser(endpoint, options = nil) {
+    give Browser.connect(endpoint, options)
+}

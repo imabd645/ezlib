@@ -1,0 +1,265 @@
+# ============================================================================
+# ssh/src/client.ez — SshClient over Windows OpenSSH (ssh/scp/sftp)
+# ============================================================================
+
+use "ssh/src/errors.ez"
+use "ssh/src/util.ez"
+
+export model SshClient {
+    init(options = nil) {
+        self.options = sshCopyDict(options)
+        when not has_key(self.options, "port") { self.options["port"] = 22 }
+        when not has_key(self.options, "strictHostKeyChecking") { self.options["strictHostKeyChecking"] = "accept-new" }
+        when not has_key(self.options, "batchMode") { self.options["batchMode"] = true }
+        when not has_key(self.options, "connectTimeoutMs") { self.options["connectTimeoutMs"] = 10000 }
+    }
+
+    # SshClient.connect("host", options) or SshClient.connect({"host": "...", ...})
+    static task connect(hostOrOptions = nil, options = nil) {
+        opts = {}
+        when typeOf(hostOrOptions) == "dictionary" or typeOf(hostOrOptions) == "dict" {
+            opts = sshCopyDict(hostOrOptions)
+        } other when typeOf(hostOrOptions) == "string" and str(hostOrOptions) != "" {
+            opts["host"] = str(hostOrOptions)
+        }
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            get k in keys(options) { opts[k] = options[k] }
+        }
+        give SshClient(opts)
+    }
+
+    static task available(options = nil) {
+        opts = sshCopyDict(options)
+        exe = sshResolveBinary(opts, "ssh")
+        give sshExecutableExists(exe)
+    }
+
+    static task version(options = nil) {
+        opts = sshCopyDict(options)
+        exe = sshResolveBinary(opts, "ssh")
+        dir = await sshNewTempDir()
+        res = await sshRunCapture(exe, ["-V"], dir, "version")
+        await sshCleanupDir(dir)
+        text = trim(str(res["stderr"]) + str(res["stdout"]))
+        give text
+    }
+
+    task _merged(options = nil) {
+        opts = sshCopyDict(self.options)
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            get k in keys(options) { opts[k] = options[k] }
+        }
+        give opts
+    }
+
+    task _target(opts) {
+        host = str(sshOpt(opts, "host", ""))
+        when host == "" { throw SshError("host is required") }
+        user = str(sshOpt(opts, "user", ""))
+        when user != "" { give user + "@" + host }
+        give host
+    }
+
+    task _hostLabel(opts) {
+        host = str(sshOpt(opts, "host", ""))
+        user = str(sshOpt(opts, "user", ""))
+        when user != "" { give user + "@" + host }
+        give host
+    }
+
+    task _commonArgs(kind, opts) {
+        args = []
+        port = floor(sshOpt(opts, "port", 22))
+        when kind == "ssh" {
+            push(args, "-p")
+        } other {
+            push(args, "-P")
+        }
+        push(args, str(port))
+
+        identity = sshOpt(opts, "identity", sshOpt(opts, "identityFile", ""))
+        when identity != nil and str(identity) != "" {
+            push(args, "-i")
+            push(args, str(identity))
+        }
+
+        when sshOpt(opts, "batchMode", true) == true {
+            push(args, "-o")
+            push(args, "BatchMode=yes")
+        }
+        strict = sshOpt(opts, "strictHostKeyChecking", "accept-new")
+        when strict != nil and str(strict) != "" {
+            push(args, "-o")
+            push(args, "StrictHostKeyChecking=" + str(strict))
+        }
+        known = sshOpt(opts, "knownHostsFile", "")
+        when known != nil and str(known) != "" {
+            push(args, "-o")
+            push(args, "UserKnownHostsFile=" + str(known))
+        }
+        timeoutMs = floor(sshOpt(opts, "connectTimeoutMs", 10000))
+        secs = floor(timeoutMs / 1000)
+        when secs < 1 { secs = 1 }
+        push(args, "-o")
+        push(args, "ConnectTimeout=" + str(secs))
+
+        jump = sshOpt(opts, "proxyJump", "")
+        when jump != nil and str(jump) != "" {
+            push(args, "-J")
+            push(args, str(jump))
+        }
+        extras = sshOpt(opts, "options", sshOpt(opts, "extraOptions", nil))
+        when typeOf(extras) == "dictionary" or typeOf(extras) == "dict" {
+            get k in keys(extras) {
+                push(args, "-o")
+                push(args, str(k) + "=" + str(extras[k]))
+            }
+        } other when typeOf(extras) == "array" {
+            get x in extras { push(args, str(x)) }
+        }
+        give args
+    }
+
+    # Run a shell command/script on the remote host.
+    # Returns {"stdout", "stderr", "exitCode", "ok"}.
+    task run(command, options = nil) {
+        opts = await self._merged(options)
+        exe = sshResolveBinary(opts, "ssh")
+        target = await self._target(opts)
+        dir = await sshNewTempDir()
+        try {
+            scriptPath = sshJoin(dir, "remote.sh")
+            body = str(command)
+            nl = chr(10)
+            when not endsWith(body, nl) { body = body + nl }
+            sshWriteFileSafe(scriptPath, body)
+
+            args = ["-T"]
+            get a in self._commonArgs("ssh", opts) { push(args, a) }
+            push(args, target)
+            res = await sshRunCapture(exe, args, dir, "ssh", scriptPath)
+            await sshCleanupDir(dir)
+            res["ok"] = res["exitCode"] == 0
+            give res
+        } catch (e) {
+            await sshCleanupDir(dir)
+            throw e
+        }
+    }
+
+    # Run a remote command and return stdout; throws SshError on non-zero exit.
+    task exec(command, options = nil) {
+        res = await self.run(command, options)
+        when res["exitCode"] != 0 {
+            label = await self._hostLabel(await self._merged(options))
+            msg = "ssh command failed on " + label + " (exit " + str(res["exitCode"]) + ")"
+            errText = trim(str(res["stderr"]))
+            when errText != "" { msg = msg + ": " + errText }
+            throw SshError(msg)
+        }
+        give str(res["stdout"])
+    }
+
+    # Interactive SSH session attached to the current console.
+    task shell(options = nil) {
+        opts = await self._merged(options)
+        when options == nil or typeOf(options) != "dictionary" and typeOf(options) != "dict" {
+            opts["batchMode"] = false
+        } other when not has_key(options, "batchMode") {
+            opts["batchMode"] = false
+        }
+        exe = sshResolveBinary(opts, "ssh")
+        target = await self._target(opts)
+        args = []
+        get a in self._commonArgs("ssh", opts) { push(args, a) }
+        push(args, target)
+        cmd = "call " + sshQuoteArg(exe)
+        get a in args { cmd = cmd + " " + sshQuoteArg(a) }
+        give system(cmd)
+    }
+
+    task interactive(options = nil) {
+        give await self.shell(options)
+    }
+
+    task upload(localPath, remotePath, options = nil) {
+        opts = await self._merged(options)
+        when not File.exists(str(localPath)) {
+            throw SshError("local file not found: " + str(localPath))
+        }
+        exe = sshResolveBinary(opts, "scp")
+        target = await self._target(opts)
+        args = []
+        when sshOpt(opts, "recursive", false) == true { push(args, "-r") }
+        get a in self._commonArgs("scp", opts) { push(args, a) }
+        push(args, str(localPath))
+        push(args, target + ":" + str(remotePath))
+        dir = await sshNewTempDir()
+        res = await sshRunCapture(exe, args, dir, "scp")
+        await sshCleanupDir(dir)
+        when res["exitCode"] != 0 {
+            throw SshError("scp upload failed (exit " + str(res["exitCode"]) + "): " + trim(str(res["stderr"])))
+        }
+        give true
+    }
+
+    task download(remotePath, localPath, options = nil) {
+        opts = await self._merged(options)
+        exe = sshResolveBinary(opts, "scp")
+        target = await self._target(opts)
+        args = []
+        when sshOpt(opts, "recursive", false) == true { push(args, "-r") }
+        get a in self._commonArgs("scp", opts) { push(args, a) }
+        push(args, target + ":" + str(remotePath))
+        push(args, str(localPath))
+        dir = await sshNewTempDir()
+        res = await sshRunCapture(exe, args, dir, "scp")
+        await sshCleanupDir(dir)
+        when res["exitCode"] != 0 {
+            throw SshError("scp download failed (exit " + str(res["exitCode"]) + "): " + trim(str(res["stderr"])))
+        }
+        give true
+    }
+
+    # Run SFTP batch commands (e.g. "ls -l /var\nput local remote").
+    task sftpBatch(batch, options = nil) {
+        opts = await self._merged(options)
+        exe = sshResolveBinary(opts, "sftp")
+        target = await self._target(opts)
+        dir = await sshNewTempDir()
+        try {
+            batchPath = sshJoin(dir, "sftp_batch.txt")
+            body = str(batch)
+            nl = chr(10)
+            when not endsWith(body, nl) { body = body + nl }
+            sshWriteFileSafe(batchPath, body)
+
+            args = []
+            get a in self._commonArgs("sftp", opts) { push(args, a) }
+            push(args, "-b")
+            push(args, batchPath)
+            push(args, target)
+            res = await sshRunCapture(exe, args, dir, "sftp")
+            await sshCleanupDir(dir)
+            res["ok"] = res["exitCode"] == 0
+            give res
+        } catch (e) {
+            await sshCleanupDir(dir)
+            throw e
+        }
+    }
+
+    # List a remote directory (returns the sftp result dict; stdout has `ls -l`).
+    task list(remotePath = ".", options = nil) {
+        p = replace(str(remotePath), "\"", "\\\"")
+        res = await self.sftpBatch("ls -l \"" + p + "\"", options)
+        when res["exitCode"] != 0 {
+            throw SshError("sftp list failed (exit " + str(res["exitCode"]) + "): " + trim(str(res["stderr"])))
+        }
+        give res
+    }
+
+    task disconnect() {
+        give nil
+    }
+}

@@ -1,0 +1,187 @@
+# ============================================================================
+# browser/src/launcher.ez — Chromium executable discovery and process launch
+# ============================================================================
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+
+export task browserFindExecutable(options = nil) {
+    custom = browserOpt(options, "executablePath", nil)
+    when typeOf(custom) == "string" and custom != "" {
+        when browserFileExists(custom) { give custom }
+        throw LaunchError("executablePath does not exist: " + custom, custom)
+    }
+
+    envNames = ["BROWSER_PATH", "CHROME_PATH", "CHROMIUM_PATH", "EDGE_PATH"]
+    get n in envNames {
+        v = browserEnv(n)
+        when v != "" and browserFileExists(v) { give v }
+    }
+
+    candidates = []
+    localApp = browserEnv("LOCALAPPDATA")
+    when localApp != "" {
+        localApp = replace(localApp, "\\", "/")
+        push(candidates, localApp + "/Google/Chrome/Application/chrome.exe")
+        push(candidates, localApp + "/Chromium/Application/chrome.exe")
+    }
+    push(candidates, "C:/Program Files/Google/Chrome/Application/chrome.exe")
+    push(candidates, "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe")
+    push(candidates, "C:/Program Files/Chromium/Application/chrome.exe")
+    push(candidates, "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
+    push(candidates, "C:/Program Files/Microsoft/Edge/Application/msedge.exe")
+
+    get c in candidates {
+        when browserFileExists(c) { give c }
+    }
+    throw LaunchError("No Chromium-based browser found (looked for Chrome, Chromium and Edge). Pass options[\"executablePath\"] or set CHROME_PATH.", "")
+}
+
+export task browserBuildLaunchArgs(userDataDir, options = nil) {
+    args = []
+    headless = browserOpt(options, "headless", true)
+    headlessMode = browserOpt(options, "headlessMode", "new")
+    when headless == true or headless == 1 {
+        when str(headlessMode) == "old" {
+            push(args, "--headless")
+        } other {
+            push(args, "--headless=new")
+        }
+    }
+
+    push(args, "--remote-debugging-port=0")
+    push(args, "--user-data-dir=\"" + str(userDataDir) + "\"")
+    push(args, "--no-first-run")
+    push(args, "--no-default-browser-check")
+    push(args, "--disable-background-networking")
+    push(args, "--disable-component-update")
+    push(args, "--disable-sync")
+    push(args, "--disable-extensions")
+    when browserOpt(options, "disableGpu", false) == true {
+        push(args, "--disable-gpu")
+    }
+    push(args, "--disable-dev-shm-usage")
+    # Keeps WebGL/canvas working in headless mode on machines without a usable
+    # hardware GPU (Snapchat Web and similar apps need a GL context).
+    push(args, "--enable-unsafe-swiftshader")
+    push(args, "--metrics-recording-only")
+    push(args, "--mute-audio")
+    # Keep the child from holding a console window; headless already does not.
+    push(args, "--disable-features=Translate,OptimizationGuideModelDownloading")
+
+    vw = browserOpt(options, "viewport", nil)
+    w = 1280
+    h = 720
+    when typeOf(vw) == "dictionary" or typeOf(vw) == "dict" {
+        when has_key(vw, "width") { w = floor(vw["width"]) }
+        when has_key(vw, "height") { h = floor(vw["height"]) }
+    }
+    push(args, "--window-size=" + str(w) + "," + str(h))
+
+    ua = browserOpt(options, "userAgent", "")
+    when str(ua) != "" {
+        push(args, "--user-agent=" + browserQuoteArg(str(ua)))
+    }
+
+    when browserOpt(options, "noSandbox", false) == true {
+        push(args, "--no-sandbox")
+    }
+
+    extra = browserOpt(options, "args", nil)
+    when typeOf(extra) == "array" {
+        get a in extra { push(args, browserQuoteArg(a)) }
+    } other when typeOf(extra) == "string" and len(str(extra)) > 0 {
+        push(args, str(extra))
+    }
+
+    push(args, "about:blank")
+    give join(args, " ")
+}
+
+# Launch Chromium with --remote-debugging-port=0, wait for its
+# DevToolsActivePort file, and return the browser WebSocket endpoint.
+export task browserLaunch(options = nil) {
+    exe = browserFindExecutable(options)
+    temporaryProfile = true
+    userDataDir = ""
+    customDir = browserOpt(options, "userDataDir", nil)
+    when typeOf(customDir) == "string" and trim(customDir) != "" {
+        userDataDir = replace(trim(customDir), "\\", "/")
+        temporaryProfile = false
+        try { system("mkdir \"" + userDataDir + "\" >NUL 2>&1") } catch (e) { }
+    } other {
+        tempRoot = browserTempRoot()
+        stamp = str(__process_pid()) + "-" + str(clock())
+        userDataDir = tempRoot + "/ezbrowser-profile-" + stamp
+    }
+    timeoutMs = floor(browserOpt(options, "timeoutMs", 15000))
+    portFile = browserPathJoin(userDataDir, "DevToolsActivePort")
+    # A persistent profile may still hold a previous run's port file; never
+    # mistake it for this launch's endpoint.
+    when browserFileExists(portFile) {
+        try { File.remove(portFile) } catch (e) { }
+    }
+    args = browserBuildLaunchArgs(userDataDir, options)
+    rc = browserLaunchDetached(exe, args)
+
+    start = clock()
+    content = nil
+    while content == nil {
+        content = browserReadTextFile(portFile)
+        when content == nil {
+            elapsed = clock() - start
+            when elapsed >= timeoutMs {
+                throw LaunchError("Timed out after " + str(timeoutMs) + " ms waiting for Chrome DevTools port (" + portFile + "). Check that the browser can start headless.", exe)
+            }
+            browserSleep(50)
+        }
+    }
+
+    lines = split(replace(content, "\r", ""), "\n")
+    when len(lines) < 2 {
+        when temporaryProfile { browserRemoveDir(userDataDir) }
+        throw LaunchError("Malformed DevToolsActivePort file: " + str(content), exe)
+    }
+    port = trim(lines[0])
+    wsPath = trim(lines[1])
+    when port == "" or wsPath == "" {
+        when temporaryProfile { browserRemoveDir(userDataDir) }
+        throw LaunchError("Malformed DevToolsActivePort file: " + str(content), exe)
+    }
+    endpoint = "ws://127.0.0.1:" + port + wsPath
+    give {
+        "wsEndpoint": endpoint,
+        "executablePath": exe,
+        "userDataDir": userDataDir,
+        "temporaryProfile": temporaryProfile,
+        "headless": browserOpt(options, "headless", true)
+    }
+}
+
+# Accept either a ws:// endpoint or an http://host:port DevTools URL.
+export task browserResolveEndpoint(endpoint) {
+    ep = trim(str(endpoint))
+    when startsWith(ep, "ws://") or startsWith(ep, "wss://") { give ep }
+    when ep == "" { throw LaunchError("Empty browser endpoint", "") }
+    url = ep
+    when not startsWith(ep, "http://") and not startsWith(ep, "https://") {
+        url = "http://" + ep
+    }
+    while endsWith(url, "/") { url = substr(url, 0, len(url) - 1) }
+    when not endsWith(url, "/json/version") { url = url + "/json/version" }
+    body = ""
+    try {
+        body = http_get(url)
+    } catch (e) {
+        throw LaunchError("Could not fetch " + url + ": " + str(e), "")
+    }
+    info = nil
+    try { info = parse_json(body) } catch (pe) { }
+    when typeOf(info) == "dictionary" or typeOf(info) == "dict" {
+        when has_key(info, "webSocketDebuggerUrl") {
+            w = str(info["webSocketDebuggerUrl"])
+            when w != "" { give w }
+        }
+    }
+    throw LaunchError("No webSocketDebuggerUrl in response from " + url, "")
+}

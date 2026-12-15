@@ -1,0 +1,7 @@
+use "process"
+
+proc = await Process.start("ping -n 5 127.0.0.1")
+out "started pid " + str(proc.pid)
+code = await proc.wait(10000)
+out "exit code " + str(code)
+await proc.close()

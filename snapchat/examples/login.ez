@@ -1,0 +1,9 @@
+# One-time interactive Snapchat Web login.
+# Opens a visible Chromium window using the persistent profile in ./profile.
+# Run this from your project folder (the one containing config.json).
+
+use "snapchat"
+
+root = __process_cwd()
+await SnapClient.login({"root": root})
+out "Session saved in " + root + "/profile"

@@ -1,0 +1,43 @@
+# ============================================================================
+# process/src/native.ez — Win32 process/registry functions via ezlib ffi
+# ============================================================================
+
+use "ffi" as ffi
+
+__proc_k32 = ffi.load("kernel32.dll")
+__proc_adv = ffi.load("advapi32.dll")
+
+__proc_CreateProcessA = __proc_k32.func("CreateProcessA", ffi.c_int, [
+    ffi.c_void_p, ffi.c_void_p, ffi.c_void_p, ffi.c_void_p,
+    ffi.c_uint32, ffi.c_uint32, ffi.c_void_p, ffi.c_void_p,
+    ffi.c_void_p, ffi.c_void_p
+])
+__proc_WaitForSingleObject = __proc_k32.func("WaitForSingleObject", ffi.c_uint32, [
+    ffi.c_void_p, ffi.c_uint32
+])
+__proc_GetExitCodeProcess = __proc_k32.func("GetExitCodeProcess", ffi.c_int, [
+    ffi.c_void_p, ffi.c_void_p
+])
+__proc_TerminateProcess = __proc_k32.func("TerminateProcess", ffi.c_int, [
+    ffi.c_void_p, ffi.c_uint32
+])
+__proc_CloseHandle = __proc_k32.func("CloseHandle", ffi.c_int, [ffi.c_void_p])
+__proc_GetLastError = __proc_k32.func("GetLastError", ffi.c_uint32, [])
+
+__proc_RegOpenKeyExA = __proc_adv.func("RegOpenKeyExA", ffi.c_int, [
+    ffi.c_void_p, ffi.c_char_p, ffi.c_uint32, ffi.c_uint32, ffi.c_void_p
+])
+__proc_RegSetValueExA = __proc_adv.func("RegSetValueExA", ffi.c_int, [
+    ffi.c_void_p, ffi.c_char_p, ffi.c_uint32, ffi.c_uint32, ffi.c_char_p, ffi.c_uint32
+])
+__proc_RegQueryValueExA = __proc_adv.func("RegQueryValueExA", ffi.c_int, [
+    ffi.c_void_p, ffi.c_char_p, ffi.c_void_p, ffi.c_void_p, ffi.c_void_p, ffi.c_void_p
+])
+__proc_RegDeleteValueA = __proc_adv.func("RegDeleteValueA", ffi.c_int, [
+    ffi.c_void_p, ffi.c_char_p
+])
+__proc_RegEnumValueA = __proc_adv.func("RegEnumValueA", ffi.c_int, [
+    ffi.c_void_p, ffi.c_uint32, ffi.c_void_p, ffi.c_void_p,
+    ffi.c_void_p, ffi.c_void_p, ffi.c_void_p, ffi.c_void_p
+])
+__proc_RegCloseKey = __proc_adv.func("RegCloseKey", ffi.c_int, [ffi.c_void_p])

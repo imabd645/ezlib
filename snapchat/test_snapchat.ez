@@ -1,0 +1,261 @@
+# ============================================================================
+# snapchat — regression tests
+#
+#   ez test_snapchat.ez
+#
+# Offline tests cover config/state/media/selectors/JS snippets and SnapUI
+# against synthetic DOM. The browser integration tests launch local headless
+# Chrome against data: URLs (no Snapchat login needed). If no Chromium browser
+# is installed browser tests are reported as SKIPPED.
+# ============================================================================
+
+use "image"
+use "snapchat"
+
+passes = 0
+fails = 0
+
+task check(name, actual, expected) {
+    when str(actual) == str(expected) {
+        passes = passes + 1
+        out "  [PASS] " + name
+    } other {
+        fails = fails + 1
+        out "  [FAIL] " + name + "  expected [" + str(expected) + "] got [" + str(actual) + "]"
+    }
+}
+
+task checkTrue(name, cond) {
+    check(name, cond == true, true)
+}
+
+out "=== snapchat tests ==="
+
+root = replace(__process_cwd(), "\\", "/") + "/snapchat_test_root"
+system("rmdir /s /q \"" + root + "\" >NUL 2>&1")
+wait(200)
+system("rmdir /s /q \"" + root + "\" >NUL 2>&1")
+system("mkdir \"" + root + "\" >NUL 2>&1")
+system("mkdir \"" + root + "/media\" >NUL 2>&1")
+
+# ── Utility / normalization ─────────────────────────────────────────────────
+out ""
+out "-- utilities --"
+
+check("collapse whitespace", snapCollapse("  Abd   Khan\t\n@x  "), "Abd Khan @x")
+check("normalize strips @ and lowercases", snapNorm("  @Abd  Khan "), "abd khan")
+check("word-boundary match", snapHasWord("abd khan", "abd"), true)
+check("word-boundary rejects prefix", snapHasWord("abdullah", "abd"), false)
+check("word-boundary finds later token", snapHasWord("x abd!", "abd"), true)
+check("origin from URL", snapOrigin("https://web.snapchat.com/chat?x=1"), "https://web.snapchat.com")
+check("origin without path", snapOrigin("https://web.snapchat.com"), "https://web.snapchat.com")
+check("sanitize tag", snapSanitizeTag("Abd Khan / fail!"), "Abd_Khan___fail_")
+check("path parent", snapParentDir("C:/a/b/c.json"), "C:/a/b")
+
+# ── Config ──────────────────────────────────────────────────────────────────
+out ""
+out "-- config --"
+
+cfg = await SnapConfig.load(root, nil, nil)
+check("default mode is camera", cfg.get("mode"), "camera")
+check("default camera_source is fake", cfg.get("camera_source"), "fake")
+check("default batch is true", cfg.get("batch"), true)
+check("default friends empty", len(cfg.friends()), 0)
+cfg.set("friends", ["Abd", "  @Bob ", "abd", "", "Carol"]).set("extra_unknown", "keep").save()
+check("config file written", File.exists(root + "/config.json"), true)
+cfg2 = await SnapConfig.load(root, nil, {"cameraSource": "image", "minDelaySec": 2})
+check("config persists friends and dedupes", to_json(cfg2.friends()), to_json(["Abd", "@Bob", "Carol"]))
+check("config preserves unknown keys", cfg2.get("extra_unknown"), "keep")
+check("camelCase option alias", cfg2.get("camera_source"), "image")
+check("camelCase delay alias", cfg2.get("min_delay_sec"), 2)
+cfgOverride = cfg.clone().applyOptions({"mode": "upload", "caption": "hi"})
+check("clone applies options", cfgOverride.get("mode"), "upload")
+check("clone leaves original untouched", cfg.get("mode"), "camera")
+check("rootPath relative", cfg.rootPath("logs"), root + "/logs")
+
+# ── State ───────────────────────────────────────────────────────────────────
+out ""
+out "-- state --"
+
+st = await SnapState.load(root + "/logs/unit_state.json")
+check("state empty", len(st.sentOn("2026-12-15")), 0)
+st.markSent("2026-12-15", "Abd").markSent("2026-12-15", "abd").markSent("2026-12-15", "Bob").save()
+check("markSent dedupes case-insensitively", len(st.sentOn("2026-12-15")), 2)
+check("isSent is case-insensitive", st.isSent("2026-12-15", "ABD"), true)
+check("isSent false for other day", st.isSent("2026-12-16", "Abd"), false)
+st.markMedia("a.png", "2026-12-14").save()
+st2 = await SnapState.load(root + "/logs/unit_state.json")
+check("state persists sent", st2.isSent("2026-12-15", "Bob"), true)
+check("state persists media date", st2.mediaUsed("a.png"), "2026-12-14")
+# Prune to last 60 days
+prune = await SnapState.load(root + "/logs/prune_state.json")
+repeat i = 1 to 62 {
+    suffix = str(i)
+    when i < 10 { suffix = "0" + suffix }
+    day = "2026-01-" + suffix
+    prune.markSent(day, "X")
+}
+prune.save()
+prune2 = await SnapState.load(root + "/logs/prune_state.json")
+check("state keeps at most 60 days", len(keys(prune2.data["sent"])), 60)
+
+# ── Media selection ─────────────────────────────────────────────────────────
+out ""
+out "-- media --"
+
+png64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAE0lEQVR4nGPkOiHHAANMcBZeDgAv0AD4tRHbLQAAAABJRU5ErkJggg=="
+writeFile(root + "/media/a.png", snapB64Decode(png64))
+writeFile(root + "/media/b.JPG", snapB64Decode(png64))
+writeFile(root + "/media/c.txt", "not an image")
+mcfg = await SnapConfig.load(root, nil, {"media_dir": "media"})
+mstate = await SnapState.load(root + "/logs/media_state.json")
+m1 = await SnapMedia.pick(mcfg, mstate, "2026-12-15")
+m2 = await SnapMedia.pick(mcfg, mstate, "2026-12-16")
+out "first=" + snapFileName(m1) + " second=" + snapFileName(m2)
+checkTrue("media picker chooses an image extension",
+          endsWith(lower(m1), ".png") or endsWith(lower(m1), ".jpg"))
+checkTrue("media picker rotates least-recently-used", m1 != m2)
+checkTrue("media picker never picks non-image", indexOf(m1, "c.txt") == -1 and indexOf(m2, "c.txt") == -1)
+check("media state recorded both", len(keys(mstate.data["media"])), 2)
+imgInfo = await Image.info(root + "/media/a.png")
+check("image lib reads PNG width", imgInfo["width"], 4)
+check("image lib reads PNG height", imgInfo["height"], 4)
+framePath = await SnapMedia.prepareCameraFrame(mcfg, mstate)
+checkTrue("prepareCameraFrame writes Y4M header",
+          startsWith(readFile(framePath), "YUV4MPEG2 W406 H720 F30:1 Ip A1:1 C420jpeg"))
+check("prepareCameraFrame writes full 4:2:0 frame size", File.size(framePath), 49 + 406 * 720 + 2 * 203 * 360)
+
+# ── Selectors / JS snippets ────────────────────────────────────────────────
+out ""
+out "-- selectors and JS snippets --"
+
+sels = snapSelectorList()
+check("selector table has all groups", len(keys(sels)) >= 17, true)
+check("send_button candidates present", len(sels["send_button"]) > 0, true)
+check("pick result JS mentions data-snap-pick", indexOf(snapJsPickResult("Abd", ["li"]), "data-snap-pick") != -1, true)
+check("selected recipients JS present", indexOf(snapJsSelectedRecipients(), "getBoundingClientRect") != -1, true)
+check("picker items JS present", indexOf(snapJsPickerItems(), "searchbox") != -1, true)
+check("element dump JS present", indexOf(snapJsElementDump(), "outerHTML") != -1, true)
+
+# ── Browser + SnapClient integration on synthetic page ─────────────────────
+out ""
+out "-- browser integration --"
+
+client = nil
+launched = false
+try {
+    client = await SnapClient.launch({
+        "root": root,
+        "headless": true,
+        "start_url": "data:text/html,<title>Snapchat Test</title>"
+    })
+    launched = true
+} catch (SnapError e) {
+    out "  SKIPPED browser integration: " + str(e)
+}
+
+when launched {
+    check("client page loaded start_url", await client.page.title(), "Snapchat Test")
+    ua = await client.page.evaluate("navigator.userAgent")
+    checkTrue("headless UA is normal Chrome", indexOf(ua, "HeadlessChrome") == -1 and indexOf(ua, "Chrome") != -1)
+    check("statusDict loggedIn false on foreign page", (await client.statusDict())["loggedIn"], false)
+    check("fake camera launch args include fake device",
+          indexOf(join(await client._cameraLaunchArgs(), " "), "--use-fake-device-for-media-stream") != -1, true)
+
+    logs = []
+    client.setLogger(|m| { push(logs, str(m)) })
+    html = "<html><body style='margin:0'>" +
+        "<input id='sidebar-search' role='searchbox' placeholder='Search' style='position:absolute;left:10px;top:10px;width:150px;height:30px'>" +
+        "<nav style='position:absolute;left:10px;top:50px;width:220px'>" +
+        "<div role='listitem' id='row-abd' onclick=\"document.getElementById('chatmarker').style.display='block'\">Abd Khan @abd</div>" +
+        "<div role='listitem' id='row-bob' onclick=\"document.getElementById('chatmarker').style.display='block'\">Bob @bob</div>" +
+        "<div role='listitem' id='row-abdullah'>Abdullah @abdullah</div></nav>" +
+        "<button id='chatmarker' title='Close Chat' style='display:none;position:absolute;left:250px;top:10px'>Close</button>" +
+        "<input id='picker-search' role='searchbox' placeholder='Search again' style='position:absolute;left:400px;top:10px;width:150px;height:30px'>" +
+        "<ul id='picker-list' style='position:absolute;left:380px;top:60px;width:300px;list-style:none;margin:0;padding:0'>" +
+        "<li style='height:50px'>Results</li>" +
+        "<li style='height:50px' id='pick-abd'>Abd Khan @abd</li>" +
+        "<li style='height:50px' id='pick-bob' onclick=\"var li=document.createElement('li');li.style.height='30px';li.textContent='Bob';document.getElementById('chips').appendChild(li);\">Bob @bob</li>" +
+        "</ul>" +
+        "<div style='position:absolute;left:0;top:300px;width:700px;height:50px;display:flex;align-items:center'>" +
+        "<ul id='chips' style='list-style:none;display:flex;margin:0;padding:0'><li style='height:30px'>Abd</li></ul>" +
+        "<button type='submit' style='height:40px'>Send</button></div>" +
+        "</body></html>"
+    await client.page.setContent(html)
+    ui = client.ui
+
+    row = await ui.openChat("Abd")
+    check("openChat returns clicked row text", row, "Abd Khan @abd")
+    check("openChat opens conversation", await client.page.locator("#chatmarker").isVisible(), true)
+
+    chips = await ui.selectedRecipients()
+    check("selectedRecipients reads footer chip", to_json(chips), to_json(["Abd"]))
+    items = await ui.pickerItems()
+    check("pickerItems includes Results heading", items[0]["text"], "Results")
+    check("pickerItems includes recipient rows", len(items), 3)
+    box = await ui.pickerSearchInput()
+    checkTrue("pickerSearchInput finds right-most searchbox", box != nil)
+    await box.fill("typed")
+    check("pickerSearchInput targets the right box",
+          await client.page.evaluate("document.getElementById('picker-search').value"), "typed")
+
+    ticked = await ui.selectInPicker("Bob")
+    check("selectInPicker ticks matching row", ticked, "Bob @bob")
+    check("picker chip added after select", len(await ui.selectedRecipients()), 2)
+
+    # Dialogs: receiver check uses selectedRecipients; here test camera error path
+    camErr = false
+    try {
+        await ui.openCameraComposer("", 1, 100)
+    } catch (SnapCameraError e) {
+        camErr = true
+    }
+    check("openCameraComposer reports missing video device", camErr, true)
+
+    # Inspect artifacts
+    art = await client.inspect("unit")
+    checkTrue("inspect writes screenshot", art["screenshot"] != "" and File.exists(art["screenshot"]))
+    checkTrue("inspect writes element dump", art["elements"] != "" and File.exists(art["elements"]))
+    checkTrue("inspect writes DOM", art["dom"] != "" and File.exists(art["dom"]))
+
+    # sendToFriends dry run against synthetic page
+    res = await client.sendToFriends(["Abd"], {"dryRun": true})
+    check("dry run processed one friend", res["processed"], 1)
+    check("dry run no failures", len(res["failed"]), 0)
+    client.state.markSent(snapToday(), "Abd").save()
+    res2 = await client.sendToFriends(["Abd", "Bob"], {"dryRun": true})
+    check("daily state skips already-sent friend", to_json(res2["skipped"]), to_json(["Abd"]))
+    check("daily state still processes remaining", res2["processed"], 1)
+
+    # repeatSend count=1 dry run
+    rep = await client.repeatSend(["Abd"], 30, 1, {"dryRun": true})
+    check("repeatSend runs requested cycle count", rep["cycles"], 1)
+
+    # No friends configured raises SnapError
+    emptyErr = false
+    try {
+        await client.sendToFriends([], {"dryRun": true})
+    } catch (SnapError e) {
+        emptyErr = true
+    }
+    check("sendToFriends rejects empty friend list", emptyErr, true)
+
+    checkTrue("logger received messages", len(logs) > 0)
+    await client.close()
+    check("close disconnects client", client.browser == nil, true)
+    checkTrue("persistent profile preserved after close", File.exists(root + "/profile"))
+}
+
+# Give Chromium a moment to release the persistent profile files, then clean up.
+cleanTries = 0
+while cleanTries < 12 and File.exists(root) {
+    system("rmdir /s /q \"" + root + "\" >NUL 2>&1")
+    when File.exists(root) { wait(200) }
+    cleanTries = cleanTries + 1
+}
+
+out ""
+out "========================================"
+out " passed: " + str(passes) + "   failed: " + str(fails)
+out "========================================"
+when fails > 0 { exit(1) }

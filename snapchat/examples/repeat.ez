@@ -1,0 +1,16 @@
+# Repeated snaps: send now, then every 5 minutes until count or stop.
+# Create logs/repeat.stop (or Ctrl+C) to stop early.
+# Edit intervalSec / count as needed.
+
+use "snapchat"
+
+client = await SnapClient.launch({"root": __process_cwd(), "headless": true})
+client.setLogger(|m| { out m })
+try {
+    summary = await client.repeatSend(nil, 300, 0)
+    out "repeat finished: " + to_json(summary)
+    await client.close()
+} catch (e) {
+    out "repeat error: " + str(e)
+    try { await client.close() } catch (e2) { }
+}

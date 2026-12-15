@@ -1,0 +1,22 @@
+{
+  "name": "process",
+  "version": "0.1.0",
+  "description": "Process management for EZ: run/spawn/background processes with args, cwd, env, stdin, timeout, output capture, wait/kill, plus Windows startup (Registry Run) registration.",
+  "author": "Abdullah Masood",
+  "main": "main.ez",
+  "license": "MIT",
+  "keywords": [
+    "process",
+    "subprocess",
+    "spawn",
+    "background",
+    "startup",
+    "windows",
+    "automation"
+  ],
+  "dependencies": {
+    "env": "^1.1.1",
+    "fs": "^1.1.1",
+    "ffi": "^1.1.0"
+  }
+}

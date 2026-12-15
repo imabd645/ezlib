@@ -1,0 +1,12 @@
+use "ssh"
+
+client = await SshClient.connect("server.example.com", {
+    "user": "alice",
+    "identity": "C:/Users/alice/.ssh/id_ed25519"
+})
+
+res = await client.run("uname -a && uptime")
+out res["stdout"]
+when not res["ok"] {
+    out "error: " + res["stderr"]
+}

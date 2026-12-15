@@ -1,0 +1,199 @@
+# ============================================================================
+# browser/src/element.ez — ElementHandle (a live DOM node via CDP objectId)
+# ============================================================================
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+
+export model ElementHandle {
+    init(page, objectId, selector = "") {
+        self.page = page
+        self.objectId = str(objectId)
+        self.selector = str(selector)
+        self._disposed = false
+    }
+
+    task _timeout(timeoutMs) {
+        give browserTimeout(timeoutMs, self.page.defaultTimeout)
+    }
+
+    task _call(fnSource, args = nil, timeoutMs = 30000) {
+        when self._disposed or self.objectId == "" {
+            throw ElementNotFoundError("Element handle has been disposed", self.selector)
+        }
+        self.page._ensureOpen()
+        params = {
+            "objectId": self.objectId,
+            "functionDeclaration": str(fnSource),
+            "returnByValue": true,
+            "awaitPromise": true,
+            "userGesture": true
+        }
+        when typeOf(args) == "array" and len(args) > 0 {
+            cdpArgs = []
+            get a in args { push(cdpArgs, {"value": a}) }
+            params["arguments"] = cdpArgs
+        }
+        res = nil
+        try {
+            res = await self.page.session.command("Runtime.callFunctionOn", params, timeoutMs)
+        } catch (CDPError e) {
+            msg = lower(str(e.message))
+            when contains(msg, "could not find object") or contains(msg, "cannot find context") or contains(msg, "not found") or contains(msg, "detached") {
+                throw ElementNotFoundError("Element is no longer attached to the DOM (" + self.selector + ")", self.selector)
+            }
+            throw e
+        }
+        give self.page._decodeResult(res, "ElementHandle.callFunctionOn")
+    }
+
+    task textContent(timeoutMs = nil) {
+        give self._call("function() { return this.textContent; }", nil, self._timeout(timeoutMs))
+    }
+
+    task innerText(timeoutMs = nil) {
+        give self._call("function() { return this.innerText; }", nil, self._timeout(timeoutMs))
+    }
+
+    task innerHTML(timeoutMs = nil) {
+        give self._call("function() { return this.innerHTML; }", nil, self._timeout(timeoutMs))
+    }
+
+    task inputValue(timeoutMs = nil) {
+        give self._call("function() { return this.value; }", nil, self._timeout(timeoutMs))
+    }
+
+    task getAttribute(name, timeoutMs = nil) {
+        give self._call("function(name) { return this.getAttribute(name); }", [str(name)], self._timeout(timeoutMs))
+    }
+
+    task isVisible() {
+        give self._call("function() { var r = this.getBoundingClientRect(); var cs = window.getComputedStyle(this); return !!(r.width > 0 && r.height > 0 && cs && cs.visibility !== 'hidden' && cs.display !== 'none'); }", nil, self._timeout(nil))
+    }
+
+    task isChecked() {
+        give self._call("function() { return !!this.checked; }", nil, self._timeout(nil))
+    }
+
+    task isEnabled() {
+        give self._call("function() { return !this.disabled; }", nil, self._timeout(nil))
+    }
+
+    task boundingBox() {
+        give self._call("function() { var r = this.getBoundingClientRect(); if (r.width === 0 && r.height === 0) { return null; } return {x: r.left, y: r.top, width: r.width, height: r.height}; }", nil, self._timeout(nil))
+    }
+
+    task click(options = nil) {
+        await self.page._clickObject(self.objectId, self.selector, options)
+        give self
+    }
+
+    task dblclick(options = nil) {
+        await self.page._dblclickObject(self.objectId, self.selector, options)
+        give self
+    }
+
+    task hover(options = nil) {
+        await self.page._hoverObject(self.objectId, self.selector, options)
+        give self
+    }
+
+    task fill(value, options = nil) {
+        timeoutMs = self._timeout(options)
+        fn = "function(v) { this.scrollIntoView({block: 'center', inline: 'center'}); if (this.focus) { this.focus(); } var val = (v === null || v === undefined) ? '' : String(v); var tag = (this.tagName || '').toUpperCase(); if (tag === 'INPUT' || tag === 'TEXTAREA') { var proto = tag === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype; var d = Object.getOwnPropertyDescriptor(proto, 'value'); if (d && d.set) { d.set.call(this, val); } else { this.value = val; } this.dispatchEvent(new Event('input', {bubbles: true})); this.dispatchEvent(new Event('change', {bubbles: true})); } else if (this.isContentEditable) { this.textContent = val; this.dispatchEvent(new Event('input', {bubbles: true})); } else { this.value = val; this.dispatchEvent(new Event('input', {bubbles: true})); } return this.value === undefined ? val : this.value; }"
+        await self._call(fn, [str(value)], timeoutMs)
+        give self
+    }
+
+    task focus(timeoutMs = nil) {
+        await self._call("function() { this.scrollIntoView({block: 'center', inline: 'center'}); if (this.focus) { this.focus(); } return true; }", nil, self._timeout(timeoutMs))
+        give self
+    }
+
+    task type(text, options = nil) {
+        await self.focus(browserTimeout(options, self.page.defaultTimeout))
+        self.page.keyboard.type(str(text), options)
+        give self
+    }
+
+    task press(key, options = nil) {
+        await self.focus(browserTimeout(options, self.page.defaultTimeout))
+        self.page.keyboard.press(str(key), options)
+        give self
+    }
+
+    task selectOption(values, options = nil) {
+        timeoutMs = self._timeout(options)
+        fn = "function(vals) { if (this.tagName !== 'SELECT') { return []; } var arr = Array.isArray(vals) ? vals : [vals]; var wanted = []; for (var i = 0; i < arr.length; i++) { wanted.push(String(arr[i])); } var matches = []; var chosen = []; var multi = !!this.multiple; for (var oi = 0; oi < this.options.length; oi++) { var opt = this.options[oi]; var hit = wanted.indexOf(String(opt.value)) !== -1 || wanted.indexOf(String(opt.label)) !== -1; matches.push(hit); if (hit) { chosen.push(opt.value); } } if (!multi && chosen.length > 0) { this.selectedIndex = -1; } for (var si = 0; si < this.options.length; si++) { this.options[si].selected = matches[si]; } this.dispatchEvent(new Event('input', {bubbles: true})); this.dispatchEvent(new Event('change', {bubbles: true})); return chosen; }"
+        args = nil
+        when typeOf(values) == "array" { args = [values] } other { args = [[values]] }
+        result = await self._call(fn, args, timeoutMs)
+        give result
+    }
+
+    task check(options = nil) {
+        when self.isChecked() == false {
+            await self.click(options)
+        }
+        give self
+    }
+
+    task uncheck(options = nil) {
+        when self.isChecked() == true {
+            await self.click(options)
+        }
+        give self
+    }
+
+    task evaluate(fnSource, arg = nil, timeoutMs = nil) {
+        fn = "function() { var args = [this].concat(Array.prototype.slice.call(arguments)); return (" + str(fnSource) + ").apply(this, args); }"
+        args = nil
+        when arg != nil { args = [arg] }
+        give self._call(fn, args, self._timeout(timeoutMs))
+    }
+
+    task screenshot(options = nil) {
+        box = await self.boundingBox()
+        when box == nil {
+            throw ElementNotFoundError("Element has no visible bounding box (" + self.selector + ")", self.selector)
+        }
+        opts = {}
+        when typeOf(options) == "dictionary" or typeOf(options) == "dict" {
+            get k in keys(options) { opts[k] = options[k] }
+        }
+        opts["clip"] = box
+        give await self.page.screenshot(opts)
+    }
+
+    task setInputFiles(files) {
+        self.page._ensureOpen()
+        when self._disposed or self.objectId == "" {
+            throw ElementNotFoundError("Element handle has been disposed", self.selector)
+        }
+        paths = []
+        t = typeOf(files)
+        when t == "string" {
+            push(paths, browserAbsPath(files))
+        } other when t == "array" {
+            get f in files { push(paths, browserAbsPath(f)) }
+        } other {
+            throw BrowserError("setInputFiles expects a path string or array of paths")
+        }
+        await self.page.session.command("DOM.setFileInputFiles", {
+            "files": paths,
+            "objectId": self.objectId
+        }, self.page.defaultTimeout)
+        give self
+    }
+
+    task dispose() {
+        when not self._disposed and self.objectId != "" {
+            self._disposed = true
+            try {
+                self.page.session.sendNoWait("Runtime.releaseObject", {"objectId": self.objectId})
+            } catch (e) { }
+        }
+        self.objectId = ""
+        give nil
+    }
+}

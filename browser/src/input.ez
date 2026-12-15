@@ -1,0 +1,247 @@
+# ============================================================================
+# browser/src/input.ez — Keyboard and Mouse input devices (CDP Input domain)
+# ============================================================================
+
+use "browser/src/errors.ez"
+use "browser/src/util.ez"
+
+# ── Mouse ───────────────────────────────────────────────────────────────────
+
+export model Mouse {
+    init(page) {
+        self.page = page
+        self.x = 0
+        self.y = 0
+        self.button = "left"
+    }
+
+    task _dispatch(eventType, x, y, button = "none", clickCount = 1, modifiers = 0, timeoutMs = 30000) {
+        self.page._ensureOpen()
+        params = {
+            "type": str(eventType),
+            "x": x,
+            "y": y,
+            "button": str(button),
+            "clickCount": floor(clickCount)
+        }
+        when modifiers != 0 { params["modifiers"] = floor(modifiers) }
+        await self.page.session.command("Input.dispatchMouseEvent", params, timeoutMs)
+        give nil
+    }
+
+    task move(x, y, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        await self._dispatch("mouseMoved", x, y, "none", 0, 0, timeoutMs)
+        self.x = x
+        self.y = y
+        give self
+    }
+
+    task down(button = "left", clickCount = 1, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        await self._dispatch("mousePressed", self.x, self.y, button, clickCount, 0, timeoutMs)
+        self.button = button
+        give self
+    }
+
+    task up(button = "left", clickCount = 1, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        await self._dispatch("mouseReleased", self.x, self.y, button, clickCount, 0, timeoutMs)
+        give self
+    }
+
+    task click(x, y, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        button = str(browserOpt(options, "button", "left"))
+        clickCount = floor(browserOpt(options, "clickCount", 1))
+        delay = floor(browserOpt(options, "delay", 0))
+        self.x = x
+        self.y = y
+        await self._dispatch("mouseMoved", x, y, "none", 0, 0, timeoutMs)
+        await self._dispatch("mousePressed", x, y, button, clickCount, 0, timeoutMs)
+        when delay > 0 { wait(delay) }
+        await self._dispatch("mouseReleased", x, y, button, clickCount, 0, timeoutMs)
+        self.button = button
+        give self
+    }
+
+    task dblclick(x, y, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        button = str(browserOpt(options, "button", "left"))
+        await self._dispatch("mouseMoved", x, y, "none", 0, 0, timeoutMs)
+        await self._dispatch("mousePressed", x, y, button, 1, 0, timeoutMs)
+        await self._dispatch("mouseReleased", x, y, button, 1, 0, timeoutMs)
+        await self._dispatch("mousePressed", x, y, button, 2, 0, timeoutMs)
+        await self._dispatch("mouseReleased", x, y, button, 2, 0, timeoutMs)
+        self.x = x
+        self.y = y
+        self.button = button
+        give self
+    }
+
+    task wheel(deltaX, deltaY, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        self.page._ensureOpen()
+        params = {
+            "type": "mouseWheel",
+            "x": self.x,
+            "y": self.y,
+            "deltaX": deltaX,
+            "deltaY": deltaY
+        }
+        await self.page.session.command("Input.dispatchMouseEvent", params, timeoutMs)
+        give self
+    }
+}
+
+# ── Keyboard ────────────────────────────────────────────────────────────────
+
+export model Keyboard {
+    init(page) {
+        self.page = page
+    }
+
+    task _keyInfo(keyName) {
+        k = str(keyName)
+        when k == "Enter" { give {"key": "Enter", "code": "Enter", "vk": 13, "text": "\r"} }
+        when k == "Tab" { give {"key": "Tab", "code": "Tab", "vk": 9, "text": ""} }
+        when k == "Escape" { give {"key": "Escape", "code": "Escape", "vk": 27, "text": ""} }
+        when k == "Backspace" { give {"key": "Backspace", "code": "Backspace", "vk": 8, "text": ""} }
+        when k == "Delete" { give {"key": "Delete", "code": "Delete", "vk": 46, "text": ""} }
+        when k == "ArrowLeft" { give {"key": "ArrowLeft", "code": "ArrowLeft", "vk": 37, "text": ""} }
+        when k == "ArrowUp" { give {"key": "ArrowUp", "code": "ArrowUp", "vk": 38, "text": ""} }
+        when k == "ArrowRight" { give {"key": "ArrowRight", "code": "ArrowRight", "vk": 39, "text": ""} }
+        when k == "ArrowDown" { give {"key": "ArrowDown", "code": "ArrowDown", "vk": 40, "text": ""} }
+        when k == "Home" { give {"key": "Home", "code": "Home", "vk": 36, "text": ""} }
+        when k == "End" { give {"key": "End", "code": "End", "vk": 35, "text": ""} }
+        when k == "PageUp" { give {"key": "PageUp", "code": "PageUp", "vk": 33, "text": ""} }
+        when k == "PageDown" { give {"key": "PageDown", "code": "PageDown", "vk": 34, "text": ""} }
+        when k == " " or k == "Space" { give {"key": " ", "code": "Space", "vk": 32, "text": " "} }
+        # Printable single character.
+        when len(k) == 1 {
+            code = k
+            when k >= "a" and k <= "z" { code = "Key" + upper(k) }
+            other when k >= "A" and k <= "Z" { code = "Key" + k }
+            other when k >= "0" and k <= "9" { code = "Digit" + k }
+            give {"key": k, "code": code, "vk": ord(lower(k)), "text": k}
+        }
+        give {"key": k, "code": k, "vk": 0, "text": ""}
+    }
+
+    task _modifierInfo(name) {
+        n = lower(str(name))
+        when n == "alt" { give {"key": "Alt", "code": "AltLeft", "vk": 18, "bit": 1} }
+        when n == "control" or n == "ctrl" { give {"key": "Control", "code": "ControlLeft", "vk": 17, "bit": 2} }
+        when n == "meta" or n == "cmd" or n == "command" { give {"key": "Meta", "code": "MetaLeft", "vk": 91, "bit": 4} }
+        when n == "shift" { give {"key": "Shift", "code": "ShiftLeft", "vk": 16, "bit": 8} }
+        give nil
+    }
+
+    task _dispatchKey(kind, info, modifiers = 0, timeoutMs = 30000) {
+        self.page._ensureOpen()
+        params = {
+            "type": str(kind),
+            "key": info["key"],
+            "code": info["code"],
+            "windowsVirtualKeyCode": floor(info["vk"]),
+            "nativeVirtualKeyCode": floor(info["vk"])
+        }
+        when modifiers != 0 { params["modifiers"] = floor(modifiers) }
+        text = str(info["text"])
+        when text != "" and (kind == "keyDown" or kind == "rawKeyDown") { params["text"] = text }
+        await self.page.session.command("Input.dispatchKeyEvent", params, timeoutMs)
+        give nil
+    }
+
+    task press(keyName, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        delay = floor(browserOpt(options, "delay", 0))
+        raw = str(keyName)
+        # Parse "Control+Shift+A" style chords.
+        pieces = split(raw, "+")
+        mods = []
+        mainKey = raw
+        when len(pieces) > 1 {
+            mi = 0
+            while mi < len(pieces) - 1 {
+                modInfo = self._modifierInfo(pieces[mi])
+                when modInfo != nil { push(mods, modInfo) }
+                mi = mi + 1
+            }
+            mainKey = pieces[len(pieces) - 1]
+        }
+
+        modBits = 0
+        get m in mods { modBits = modBits | floor(m["bit"]) }
+        get m in mods {
+            await self._dispatchKey("rawKeyDown", m, modBits, timeoutMs)
+        }
+
+        info = self._keyInfo(mainKey)
+        await self._dispatchKey("keyDown", info, modBits, timeoutMs)
+        await self._dispatchKey("keyUp", info, modBits, timeoutMs)
+        when delay > 0 { wait(delay) }
+
+        # Release modifiers in reverse order.
+        ri = len(mods) - 1
+        while ri >= 0 {
+            m = mods[ri]
+            await self._dispatchKey("keyUp", m, 0, timeoutMs)
+            ri = ri - 1
+        }
+        give nil
+    }
+
+    task down(keyName, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        raw = str(keyName)
+        mod = self._modifierInfo(raw)
+        when mod != nil {
+            await self._dispatchKey("rawKeyDown", mod, floor(mod["bit"]), timeoutMs)
+            give nil
+        }
+        info = self._keyInfo(raw)
+        await self._dispatchKey("keyDown", info, 0, timeoutMs)
+        give nil
+    }
+
+    task up(keyName, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        raw = str(keyName)
+        mod = self._modifierInfo(raw)
+        when mod != nil {
+            await self._dispatchKey("keyUp", mod, 0, timeoutMs)
+            give nil
+        }
+        info = self._keyInfo(raw)
+        await self._dispatchKey("keyUp", info, 0, timeoutMs)
+        give nil
+    }
+
+    task type(text, options = nil) {
+        timeoutMs = browserTimeout(options, self.page.defaultTimeout)
+        delay = floor(browserOpt(options, "delay", 0))
+        s = str(text)
+        total = len(s)
+        i = 0
+        while i < total {
+            ch = substr(s, i, 1)
+            when ch == "\n" or ch == "\r\n" {
+                await self.press("Enter", timeoutMs)
+            } other {
+                info = {"key": ch, "code": ch, "vk": 0, "text": ch}
+                await self._dispatchKey("keyDown", info, 0, timeoutMs)
+                await self._dispatchKey("keyUp", info, 0, timeoutMs)
+            }
+            when delay > 0 { wait(delay) }
+            i = i + 1
+        }
+        give nil
+    }
+
+    task insertText(text) {
+        self.page._ensureOpen()
+        await self.page.session.command("Input.insertText", {"text": str(text)}, self.page.defaultTimeout)
+        give nil
+    }
+}

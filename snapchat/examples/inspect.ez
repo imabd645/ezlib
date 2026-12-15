@@ -1,0 +1,20 @@
+# Open Snapchat Web, wait a few seconds, then dump screenshot + visible elements
+# + DOM into screenshots/ and logs/ for selector tuning.
+
+use "snapchat"
+
+client = await SnapClient.launch({"root": __process_cwd(), "headless": false})
+try {
+    await client.page.waitForTimeout(5000)
+    art = await client.inspect("tuning")
+    out "Saved:"
+    out "  screenshot: " + str(art["screenshot"])
+    out "  elements:   " + str(art["elements"])
+    out "  dom:        " + str(art["dom"])
+    out "  url:        " + str(art["url"])
+    out "  title:      " + str(art["title"])
+    await client.close()
+} catch (e) {
+    out "inspect error: " + str(e)
+    try { await client.close() } catch (e2) { }
+}

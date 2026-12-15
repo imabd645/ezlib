@@ -1,0 +1,18 @@
+{
+  "name": "image",
+  "version": "0.1.0",
+  "description": "Pure-EZ image decoding/resizing via Windows GDI+ FFI (PNG, JPEG, GIF, BMP): image info and Y4M webcam-frame generation with cover-crop and YCbCr 4:2:0 conversion.",
+  "author": "Abdullah Masood",
+  "main": "main.ez",
+  "license": "MIT",
+  "keywords": [
+    "image",
+    "gdiplus",
+    "ffi",
+    "y4m",
+    "webcam",
+    "png",
+    "jpeg"
+  ],
+  "dependencies": {}
+}

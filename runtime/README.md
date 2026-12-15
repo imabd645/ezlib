@@ -136,6 +136,23 @@ The `rt.stack` controller allows capturing live call stack backtraces and inspec
 | `currentDepth()` | `number` | Returns the current call stack depth. |
 | `maxDepth()` | `number` | Alias for `rt.vm.getMaxRecursionDepth()`. |
 | `setMaxDepth(depth)` | `bool` | Alias for `rt.vm.setMaxRecursionDepth(depth)`. |
+| `isMainModule()` | `bool` | `true` when running directly as the main script; `false` when imported with `use` |
+| `moduleFile()` | `string` | File path of the current top-level module frame |
+
+Top-level helper: `isMainModule()` (after `use "runtime"`) mirrors `rt.stack.isMainModule()`.
+
+### Guarding main code (`__name__ == "__main__"` equivalent)
+
+```ez
+use "runtime" as rt
+
+# ... tasks, models, reusable helpers ...
+
+when rt.stack.isMainModule() {
+    # Runs only when this file is executed directly, not when imported.
+    main()
+}
+```
 
 ### Example:
 ```ez

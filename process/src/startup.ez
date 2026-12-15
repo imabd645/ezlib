@@ -1,0 +1,156 @@
+# ============================================================================
+# process/src/startup.ez — Windows startup registration (Registry Run keys)
+# ============================================================================
+
+use "ffi" as ffi
+use "process/src/errors.ez"
+use "process/src/util.ez"
+use "process/src/native.ez"
+
+HKCU = 0x80000001
+HKLM = 0x80000002
+KEY_READ_WRITE = 0x2001F
+REG_SZ = 1
+ERROR_SUCCESS = 0
+ERROR_FILE_NOT_FOUND = 2
+ERROR_NO_MORE_ITEMS = 259
+
+export model Startup {
+    static task _rootKey(options) {
+        scope = lower(str(processOpt(options, "scope", "user")))
+        when scope == "machine" or scope == "system" or scope == "hklm" {
+            give HKLM
+        }
+        give HKCU
+    }
+
+    static task _subKey(options) {
+        sub = processOpt(options, "subkey", nil)
+        when typeOf(sub) == "string" and sub != "" { give sub }
+        give "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    }
+
+    static task _openWrite(options) {
+        root = await Startup._rootKey(options)
+        sub = await Startup._subKey(options)
+        hk = ffi.alloc(8)
+        rc = __proc_RegOpenKeyExA(root, sub, 0, KEY_READ_WRITE, hk.addr())
+        when rc != ERROR_SUCCESS {
+            try { hk.free() } catch (e) { }
+            throw ProcessError("could not open startup registry key (error " + str(rc) + ", scope " + str(processOpt(options, "scope", "user")) + ")")
+        }
+        handle = hk.readUInt64(0)
+        try { hk.free() } catch (e2) { }
+        give handle
+    }
+
+    static task _openRead(options) {
+        root = await Startup._rootKey(options)
+        sub = await Startup._subKey(options)
+        hk = ffi.alloc(8)
+        rc = __proc_RegOpenKeyExA(root, sub, 0, 0x0001, hk.addr())
+        when rc != ERROR_SUCCESS {
+            try { hk.free() } catch (e) { }
+            give 0
+        }
+        handle = hk.readUInt64(0)
+        try { hk.free() } catch (e2) { }
+        give handle
+    }
+
+    # Register a command to run at user/machine logon. Returns true.
+    static task add(name, command, options = nil) {
+        opts = processCopyDict(options)
+        hKey = await Startup._openWrite(opts)
+        value = str(command)
+        rc = __proc_RegSetValueExA(hKey, str(name), 0, REG_SZ, value, len(value) + 1)
+        try { __proc_RegCloseKey(hKey) } catch (e) { }
+        when rc != ERROR_SUCCESS {
+            throw ProcessError("could not add startup entry '" + str(name) + "' (error " + str(rc) + ")")
+        }
+        give true
+    }
+
+    # Remove a startup entry. Returns true if it existed and was removed.
+    static task remove(name, options = nil) {
+        opts = processCopyDict(options)
+        hKey = await Startup._openWrite(opts)
+        rc = __proc_RegDeleteValueA(hKey, str(name))
+        try { __proc_RegCloseKey(hKey) } catch (e) { }
+        give rc == ERROR_SUCCESS
+    }
+
+    # Get the command registered under name, or "" if not present.
+    static task get(name, options = nil) {
+        opts = processCopyDict(options)
+        hKey = await Startup._openRead(opts)
+        when hKey == 0 { give "" }
+        sizeBuf = ffi.alloc(8)
+        sizeBuf.writeUInt32(0, 4096)
+        dataBuf = ffi.alloc(4096)
+        rc = __proc_RegQueryValueExA(hKey, str(name), 0, 0, dataBuf.addr(), sizeBuf.addr())
+        result = ""
+        when rc == ERROR_SUCCESS {
+            result = dataBuf.readString(4096)
+        }
+        try { __proc_RegCloseKey(hKey) } catch (e) { }
+        try { sizeBuf.free() } catch (e2) { }
+        try { dataBuf.free() } catch (e3) { }
+        give result
+    }
+
+    static task exists(name, options = nil) {
+        opts = processCopyDict(options)
+        hKey = await Startup._openRead(opts)
+        when hKey == 0 { give false }
+        sizeBuf = ffi.alloc(8)
+        sizeBuf.writeUInt32(0, 4096)
+        dataBuf = ffi.alloc(4096)
+        rc = __proc_RegQueryValueExA(hKey, str(name), 0, 0, dataBuf.addr(), sizeBuf.addr())
+        try { __proc_RegCloseKey(hKey) } catch (e) { }
+        try { sizeBuf.free() } catch (e2) { }
+        try { dataBuf.free() } catch (e3) { }
+        give rc == ERROR_SUCCESS
+    }
+
+    # Return a dictionary of all startup entries: {name: command}.
+    static task list(options = nil) {
+        opts = processCopyDict(options)
+        hKey = await Startup._openRead(opts)
+        entries = {}
+        when hKey == 0 { give entries }
+        nameBuf = ffi.alloc(512)
+        nameSize = ffi.alloc(8)
+        dataBuf = ffi.alloc(4096)
+        dataSize = ffi.alloc(8)
+        idx = 0
+        running = true
+        while running {
+            nameSize.writeUInt32(0, 512)
+            dataSize.writeUInt32(0, 4096)
+            rc = __proc_RegEnumValueA(hKey, idx, nameBuf.addr(), nameSize.addr(), 0, 0, dataBuf.addr(), dataSize.addr())
+            when rc == ERROR_SUCCESS {
+                vname = nameBuf.readString(512)
+                entries[vname] = dataBuf.readString(4096)
+                idx = idx + 1
+            } other {
+                running = false
+            }
+        }
+        try { __proc_RegCloseKey(hKey) } catch (e) { }
+        try { nameBuf.free() } catch (e2) { }
+        try { nameSize.free() } catch (e3) { }
+        try { dataBuf.free() } catch (e4) { }
+        try { dataSize.free() } catch (e5) { }
+        give entries
+    }
+
+    # Build a command line suitable for startup from an executable + args.
+    static task commandFor(executable, args = nil) {
+        line = processQuoteArg(str(executable))
+        when typeOf(args) == "array" {
+            get a in args { line = line + " " + processQuoteArg(a) }
+        }
+        give line
+    }
+}

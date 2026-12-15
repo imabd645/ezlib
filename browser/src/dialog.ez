@@ -1,0 +1,44 @@
+# ============================================================================
+# browser/src/dialog.ez — JavaScript dialog wrapper
+# ============================================================================
+
+use "browser/src/util.ez"
+
+export model Dialog {
+    init(page, params) {
+        self.page = page
+        self.type = str(browserOpt(params, "type", ""))
+        self.message = str(browserOpt(params, "message", ""))
+        self.defaultPrompt = str(browserOpt(params, "defaultPrompt", ""))
+        self.accepted = false
+        self.promptText = ""
+        self._handled = false
+    }
+
+    task isHandled() { give self._handled }
+
+    task accept(promptText = nil) {
+        when self._handled { give nil }
+        self._handled = true
+        self.accepted = true
+        params = {"accept": true}
+        when typeOf(promptText) == "string" {
+            self.promptText = promptText
+            params["promptText"] = promptText
+        }
+        self.page.session.sendNoWait("Page.handleJavaScriptDialog", params)
+        give nil
+    }
+
+    task dismiss() {
+        when self._handled { give nil }
+        self._handled = true
+        self.accepted = false
+        self.page.session.sendNoWait("Page.handleJavaScriptDialog", {"accept": false})
+        give nil
+    }
+
+    task toString() {
+        give "Dialog(" + str(self.type) + "): " + str(self.message)
+    }
+}

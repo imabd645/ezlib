@@ -1,0 +1,18 @@
+# Force-send one snap to a single friend right now.
+# Change the friend name below, or pass -- FriendName on the command line.
+
+use "snapchat"
+
+friend = "Abd"
+when len(argv) > 0 { friend = str(argv[0]) }
+
+client = await SnapClient.launch({"root": __process_cwd(), "headless": true})
+client.setLogger(|m| { out m })
+try {
+    await client.sendToFriend(friend, {"mode": "camera", "caption": "Hello!"})
+    out "Sent to " + friend
+    await client.close()
+} catch (e) {
+    out "failed: " + str(e)
+    try { await client.close() } catch (e2) { }
+}

@@ -1,0 +1,12 @@
+# ============================================================================
+# ssh/src/errors.ez — typed errors
+# ============================================================================
+
+export model SshError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "SshError: " + str(self.message) }
+}

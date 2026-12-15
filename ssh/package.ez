@@ -1,0 +1,21 @@
+{
+  "name": "ssh",
+  "version": "0.1.0",
+  "description": "SSH/SFTP/SCP automation for EZ using Windows OpenSSH CLI: run remote commands/scripts, interactive shell, upload/download files, and SFTP batch operations with key/config support.",
+  "author": "Abdullah Masood",
+  "main": "main.ez",
+  "license": "MIT",
+  "keywords": [
+    "ssh",
+    "sftp",
+    "scp",
+    "remote",
+    "openssh",
+    "shell",
+    "automation"
+  ],
+  "dependencies": {
+    "env": "^1.1.1",
+    "fs": "^1.1.1"
+  }
+}

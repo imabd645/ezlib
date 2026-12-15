@@ -1,0 +1,81 @@
+# ============================================================================
+# browser/src/errors.ez — Typed exception hierarchy for browser automation
+# ============================================================================
+
+export model BrowserError extends Exception {
+    init(message) {
+        super(message)
+        self.message = message
+    }
+
+    task toString() { give "BrowserError: " + str(self.message) }
+}
+
+export model LaunchError extends BrowserError {
+    init(message, executablePath = "") {
+        super(message)
+        self.executablePath = executablePath
+    }
+
+    task toString() { give "LaunchError: " + str(self.message) }
+}
+
+export model CDPError extends BrowserError {
+    init(message, code = -1, method = "") {
+        super(message)
+        self.code = code
+        self.method = method
+    }
+
+    task toString() {
+        when self.method != "" and self.code >= 0 {
+            give "CDPError [" + str(self.code) + "] " + self.method + ": " + str(self.message)
+        }
+        give "CDPError: " + str(self.message)
+    }
+}
+
+export model NavigationError extends BrowserError {
+    init(message, url = "") {
+        super(message)
+        self.url = url
+    }
+
+    task toString() { give "NavigationError: " + str(self.message) }
+}
+
+export model BrowserTimeoutError extends BrowserError {
+    init(message, timeoutMs = 0, operation = "") {
+        super(message)
+        self.timeoutMs = timeoutMs
+        self.operation = operation
+    }
+
+    task toString() { give "BrowserTimeoutError: " + str(self.message) }
+}
+
+export model ElementNotFoundError extends BrowserError {
+    init(message, selector = "") {
+        super(message)
+        self.selector = selector
+    }
+
+    task toString() { give "ElementNotFoundError: " + str(self.message) }
+}
+
+export model EvaluationError extends BrowserError {
+    init(message, expression = "") {
+        super(message)
+        self.expression = expression
+    }
+
+    task toString() { give "EvaluationError: " + str(self.message) }
+}
+
+export model TargetClosedError extends BrowserError {
+    init(message = "Target is closed") {
+        super(message)
+    }
+
+    task toString() { give "TargetClosedError: " + str(self.message) }
+}

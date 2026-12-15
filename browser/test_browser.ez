@@ -1,0 +1,341 @@
+# ============================================================================
+# browser — regression tests
+#
+#   ez test_browser.ez
+#
+# Starts a local headless Chromium (Chrome/Chromium/Edge) over CDP and runs
+# against data: URLs and setContent, so no internet connection is required.
+# If no Chromium browser is installed the suite reports SKIPPED and exits 0.
+# ============================================================================
+
+use "browser"
+
+passes = 0
+fails = 0
+
+task check(name, actual, expected) {
+    when str(actual) == str(expected) {
+        passes = passes + 1
+        out "  [PASS] " + name
+    } other {
+        fails = fails + 1
+        out "  [FAIL] " + name + "  expected [" + str(expected) + "] got [" + str(actual) + "]"
+    }
+}
+
+task byteLen(s) {
+    give buf_size(buffer(str(s)))
+}
+
+out "=== browser tests ==="
+
+browser = nil
+try {
+    browser = await Browser.launch({"headless": true, "defaultTimeout": 5000})
+} catch (LaunchError e) {
+    out "SKIPPED: no usable Chromium browser (" + str(e) + ")"
+    exit(0)
+}
+
+# ── Browser / context / page lifecycle ──────────────────────────────────────
+out ""
+out "-- lifecycle --"
+
+check("browser is connected", browser.isConnected(), true)
+check("wsEndpoint starts with ws://", startsWith(browser.wsEndpoint(), "ws://"), true)
+info = await browser.version()
+check("version exposes product", indexOf(str(info["product"]), "Chrome") != -1 or indexOf(str(info["product"]), "Edg") != -1, true)
+
+ctx = await browser.newContext()
+check("context created", ctx != nil, true)
+check("context list has one", len(await browser.contexts()), 1)
+page = await ctx.newPage()
+check("page defaultTimeout inherits browser", page.defaultTimeout, 5000)
+check("browser pages includes page", len(await browser.pages()), 1)
+check("context pages includes page", len(await ctx.pages()), 1)
+
+# Viewport emulation
+await page.setViewportSize(800, 600)
+check("viewportSize reports size", to_json(await page.viewportSize()), to_json({"width": 800, "height": 600}))
+
+# ── Content, evaluation, title/url ──────────────────────────────────────────
+out ""
+out "-- content and evaluation --"
+
+await page.setContent("<html><head><title>Hello Page</title></head><body><h1 id='title'>Hello</h1></body></html>")
+check("title()", await page.title(), "Hello Page")
+check("url() is about:blank", await page.url(), "about:blank")
+check("evaluate arithmetic", await page.evaluate("1 + 2"), 3)
+check("evaluate object", await page.evaluate("({a: 1, b: 'x'})")["b"], "x")
+check("evaluateFunction", await page.evaluateFunction("function(a) { return a * 2; }", 21), 42)
+check("content contains markup", indexOf(await page.content(), "<h1 id=\"title\">Hello</h1>") != -1, true)
+
+evalErr = false
+try { await page.evaluate("throw new Error('eval boom')") } catch (EvaluationError e) { evalErr = indexOf(str(e.message), "eval boom") != -1 }
+check("evaluate throws EvaluationError", evalErr, true)
+
+# ── Locators and actions ────────────────────────────────────────────────────
+out ""
+out "-- locators and actions --"
+
+await page.setContent("<html><body><button id='btn' data-testid='go' onclick=\"document.getElementById('out').textContent='clicked'\">Click Me</button><div id='out'></div><input id='name'><input id='agree' type='checkbox'><select id='color'><option value='r'>Red</option><option value='b'>Blue</option></select><ul><li>one</li><li>two</li><li>three</li></ul><div id='hover' onmouseover=\"this.textContent='hovered'\">not hovered</div></body></html>")
+
+await page.locator("#btn").click()
+check("click triggers DOM handler", await page.textContent("#out"), "clicked")
+
+await page.locator("text=Click Me").click()
+check("text selector clicks", await page.textContent("#out"), "clicked")
+
+await page.locator("xpath=//button[@id='btn']").click()
+check("xpath selector clicks", await page.textContent("#out"), "clicked")
+
+await page.locator("testid=go").click()
+check("testid selector clicks", await page.textContent("#out"), "clicked")
+
+await page.locator("id=btn").click()
+check("id selector clicks", await page.textContent("#out"), "clicked")
+
+await page.fill("#name", "café 日本")
+check("fill sets UTF-8 input value", await page.locator("#name").inputValue(), "café 日本")
+await page.locator("#name").fill("")
+await page.locator("#name").type("abc")
+check("type appends characters", await page.locator("#name").inputValue(), "abc")
+await page.locator("#name").press("Backspace")
+check("keyboard Backspace works", await page.locator("#name").inputValue(), "ab")
+
+await page.locator("#agree").check()
+check("check()", await page.locator("#agree").isChecked(), true)
+await page.locator("#agree").uncheck()
+check("uncheck()", await page.locator("#agree").isChecked(), false)
+
+selected = await page.locator("#color").selectOption("b")
+check("selectOption returns chosen", to_json(selected), to_json(["b"]))
+check("selectOption updates value", await page.locator("#color").inputValue(), "b")
+
+await page.locator("#hover").hover()
+check("hover triggers mouseover", await page.locator("#hover").textContent(), "hovered")
+
+check("locator count", await page.locator("li").count(), 3)
+check("locator first", await page.locator("li").first().textContent(), "one")
+check("locator last", await page.locator("li").last().textContent(), "three")
+check("locator nth", await page.locator("li").nth(1).textContent(), "two")
+check("locator allTextContents", to_json(await page.locator("li").allTextContents()), to_json(["one", "two", "three"]))
+check("locator innerText", await page.locator("#hover").innerText(), "hovered")
+check("locator innerHTML", await page.locator("#btn").innerHTML(), "Click Me")
+check("locator getAttribute", await page.locator("button").getAttribute("data-testid"), "go")
+check("locator isVisible", await page.locator("#btn").isVisible(), true)
+check("locator evaluate", await page.locator("#btn").evaluate("function(el, n) { return el.id + ':' + n; }", 7), "btn:7")
+box = await page.locator("#btn").boundingBox()
+check("boundingBox has positive width", box["width"] > 0, true)
+
+handle = await page.locator("#btn").elementHandle()
+check("elementHandle textContent", await handle.textContent(), "Click Me")
+check("elementHandle isVisible", await handle.isVisible(), true)
+await handle.evaluate("function(el) { el.setAttribute('data-x', 'yes'); }")
+check("elementHandle evaluate", await handle.getAttribute("data-x"), "yes")
+handle.dispose()
+
+direct = await page.dollar("#btn")
+check("dollar returns handle", direct != nil, true)
+direct.dispose()
+check("dollar missing returns nil", await page.dollar("#missing", 200), nil)
+
+# Waiters
+await page.evaluate("setTimeout(function() { var d = document.createElement('div'); d.id = 'late'; d.textContent = 'late'; document.body.appendChild(d); }, 80); 1")
+late = await page.waitForSelector("#late", {"timeoutMs": 2000})
+check("waitForSelector returns handle", late != nil, true)
+late.dispose()
+check("waitForSelector content", await page.textContent("#late"), "late")
+
+await page.evaluate("setTimeout(function() { window.readyFlag = true; }, 60); 1")
+check("waitForFunction resolves", await page.waitForFunction("window.readyFlag === true", nil, {"timeoutMs": 2000}), true)
+
+timedOut = false
+try {
+    await page.waitForSelector("#never", {"timeoutMs": 150})
+} catch (BrowserTimeoutError e) {
+    timedOut = true
+}
+check("waitForSelector throws BrowserTimeoutError", timedOut, true)
+
+# ── Events and dialogs ──────────────────────────────────────────────────────
+out ""
+out "-- events and dialogs --"
+
+consoleSeen = ""
+page.on("console", |m| { consoleSeen = m["text"] })
+await page.evaluate("console.log('hello', 42); 1")
+check("console event delivered", consoleSeen, "hello 42")
+check("console history recorded", page.consoleMessages()[0]["type"], "log")
+
+pageErrSeen = ""
+page.on("pageerror", |e| { pageErrSeen = e["message"] })
+await page.evaluate("setTimeout(function() { throw new Error('boom event'); }, 10); 1")
+await page.waitForTimeout(100)
+check("pageerror event delivered", indexOf(pageErrSeen, "boom event") != -1, true)
+check("pageErrors history recorded", len(page.pageErrors()) >= 1, true)
+
+dialogType = ""
+dialogMessage = ""
+page.onDialog(|d| {
+    dialogType = d.type
+    dialogMessage = d.message
+    give "accepted!"
+})
+promptResult = await page.evaluate("prompt('Your name?')")
+check("dialog type", dialogType, "prompt")
+check("dialog message", dialogMessage, "Your name?")
+check("dialog handler return accepts prompt", promptResult, "accepted!")
+check("dialogs history recorded", len(page.dialogs()) >= 1, true)
+
+page.onDialog(|d| { d.dismiss()  give nil })
+confirmResult = await page.evaluate("confirm('sure?')")
+check("dialog dismiss() returns false", confirmResult, false)
+
+# ── Scripts, styles, init scripts ───────────────────────────────────────────
+out ""
+out "-- scripts and styles --"
+
+await page.addScriptTag({"content": "window.injected = 7;"})
+check("addScriptTag content", await page.evaluate("window.injected"), 7)
+await page.addStyleTag({"content": "body { color: rgb(1, 2, 3); }"})
+check("addStyleTag content", await page.evaluate("getComputedStyle(document.body).color"), "rgb(1, 2, 3)")
+
+ctx2 = await browser.newContext()
+await ctx2.addInitScript("window.fromInit = 123;")
+p2 = await ctx2.newPage()
+await p2.goto("data:text/html,<title>Init</title>")
+check("addInitScript runs on navigation", await p2.evaluate("window.fromInit"), 123)
+await ctx2.close()
+
+# ── Navigation and history ──────────────────────────────────────────────────
+out ""
+out "-- navigation --"
+
+await page.goto("data:text/html,<title>Page One</title><h1>One</h1>")
+check("goto data URL title", await page.title(), "Page One")
+check("goto data URL content", await page.locator("h1").textContent(), "One")
+
+await page.goto("data:text/html,<title>Page Two</title><h1>Two</h1>")
+check("second goto title", await page.title(), "Page Two")
+check("goBack returns true", await page.goBack(), true)
+check("goBack title", await page.title(), "Page One")
+check("goForward returns true", await page.goForward(), true)
+check("goForward title", await page.title(), "Page Two")
+await page.reload()
+check("reload keeps title", await page.title(), "Page Two")
+
+# Load event listener
+loadCount = 0
+page.on("load", |p| { loadCount = loadCount + 1 })
+await page.goto("data:text/html,<title>Page Three</title><h1>Three</h1>")
+check("load event fired", loadCount >= 1, true)
+
+u = await page.waitForURL("data:text/html,<title>Page Three</title><h1>Three</h1>", {"timeoutMs": 1000})
+check("waitForURL exact", u != "", true)
+await page.waitForLoadState("load", {"timeoutMs": 2000})
+check("waitForLoadState returns", true, true)
+await page.waitForTimeout(20)
+check("waitForTimeout returns", true, true)
+
+# ── Cookies ─────────────────────────────────────────────────────────────────
+out ""
+out "-- cookies --"
+
+await page.setCookie({"name": "sid", "value": "abc", "url": "http://example.com"})
+pageCookies = await page.cookies()
+foundCookie = false
+get c in pageCookies { when c["name"] == "sid" and c["value"] == "abc" { foundCookie = true } }
+check("page setCookie/cookies", foundCookie, true)
+check("context cookies sees cookie", len(await ctx.cookies()) >= 1, true)
+await page.clearCookies()
+check("page clearCookies", len(await page.cookies()), 0)
+await ctx.setCookie({"name": "ctx", "value": "1", "url": "http://example.com"})
+check("context setCookie", len(await ctx.cookies()), 1)
+await ctx.clearCookies()
+check("context clearCookies", len(await ctx.cookies()), 0)
+
+# ── Screenshots and PDF ─────────────────────────────────────────────────────
+out ""
+out "-- screenshots and PDF --"
+
+await page.setContent("<html><body><h1>Screenshot</h1><p>Hello</p></body></html>")
+png = await page.screenshot()
+check("screenshot returns PNG signature", ord(substr(png, 0, 1)) == 137 and substr(png, 1, 3) == "PNG", true)
+shotPath = __process_cwd() + "/browser_test_shot.png"
+await page.screenshot({"path": shotPath})
+check("screenshot writes file", File.size(shotPath) > 100, true)
+sizeBefore = File.size(shotPath)
+fullPng = await page.screenshot({"fullPage": true})
+check("fullPage screenshot returns bytes", byteLen(fullPng) > 100, true)
+pdf = await page.pdf({"path": __process_cwd() + "/browser_test.pdf"})
+check("pdf starts with %PDF", substr(pdf, 0, 4), "%PDF")
+check("pdf writes file", File.size(__process_cwd() + "/browser_test.pdf") > 100, true)
+try { File.remove(shotPath) } catch (e) { }
+try { File.remove(__process_cwd() + "/browser_test.pdf") } catch (e) { }
+
+# ── 0.1.1 additions: selectors, UA, file input, persistent profile ──────────
+out ""
+out "-- v0.1.1 features --"
+
+await page.setContent("<html><body><button id='go' aria-label='Send To'>Send To</button><button id='send' type='submit'>Send</button><div>Log in to Snapchat now</div><input id='file' type='file'></body></html>")
+check("text=/regex/ selector", await page.locator("text=/log in to snapchat/i").innerText(), "Log in to Snapchat now")
+check("role= selector with name regex", await page.locator("role=button[name=/^send to$/i]").getAttribute("id"), "go")
+check(":has-text() selector", await page.locator("button:has-text(\"Send To\")").getAttribute("id"), "go")
+check(":text-is() selector", await page.locator("button:text-is(\"Send\")").getAttribute("id"), "send")
+
+await page.setUserAgent("EZBrowserTest/1.0")
+check("setUserAgent overrides navigator.userAgent", await page.evaluate("navigator.userAgent"), "EZBrowserTest/1.0")
+
+uploadPath = __process_cwd() + "/browser_test_upload.txt"
+writeFile(uploadPath, "hello")
+await page.setInputFiles("#file", uploadPath)
+check("setInputFiles attaches a file", await page.evaluate("document.getElementById('file').files[0].name"), "browser_test_upload.txt")
+try { File.remove(uploadPath) } catch (e) { }
+
+permErr = false
+try { await ctx.grantPermissions(["geolocation"], "https://example.com") } catch (e) { permErr = true }
+check("grantPermissions succeeds", permErr, false)
+
+profilePath = __process_cwd() + "/browser_test_profile"
+system("rmdir /s /q \"" + profilePath + "\" >NUL 2>&1")
+pb = await Browser.launch({"headless": true, "userDataDir": profilePath})
+pPage = await pb.newPage()
+await pPage.setContent("<h1>Persistent</h1>")
+check("persistent profile page works", await pPage.locator("h1").textContent(), "Persistent")
+await pb.close()
+check("persistent profile survives browser close", File.exists(profilePath + "/DevToolsActivePort"), true)
+system("rmdir /s /q \"" + profilePath + "\" >NUL 2>&1")
+
+# ── Multiple pages, closing, connect ────────────────────────────────────────
+out ""
+out "-- closing and connect --"
+
+page2 = await ctx.newPage()
+check("second page created", len(await ctx.pages()), 2)
+await page2.setContent("<h1>Second</h1>")
+check("second page evaluates", await page2.locator("h1").textContent(), "Second")
+await page2.close()
+check("closed page reports closed", page2.isClosed(), true)
+check("pages count after close", len(await ctx.pages()), 1)
+closedErr = false
+try { await page2.evaluate("1") } catch (TargetClosedError e) { closedErr = true }
+check("evaluate on closed page throws TargetClosedError", closedErr, true)
+
+endpoint = browser.wsEndpoint()
+browser2 = await Browser.connect(endpoint)
+check("Browser.connect works", indexOf(str((await browser2.version())["product"]), "Chrome") != -1 or indexOf(str((await browser2.version())["product"]), "Edg") != -1, true)
+browser2.disconnect()
+check("disconnect leaves original browser connected", browser.isConnected(), true)
+
+await ctx.close()
+check("context close removes it", len(await browser.contexts()), 0)
+await browser.close()
+check("browser close disconnects", browser.isConnected(), false)
+
+out ""
+out "========================================"
+out " passed: " + str(passes) + "   failed: " + str(fails)
+out "========================================"
+when fails > 0 { exit(1) }
+
